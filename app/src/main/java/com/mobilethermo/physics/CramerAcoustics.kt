@@ -1,0 +1,391 @@
+package com.mobilethermo.physics
+
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.sin
+
+/**
+ * Exact moist-air acoustic speed and phase-interferometry physics per:
+ * - Owen Cramer (1993), "The variation of the specific heat ratio and the speed of sound
+ *   in air with temperature, pressure, humidity, and CO2 concentration,"
+ *   J. Acoust. Soc. Am. 93(5), 2510-2516. DOI: 10.1121/1.405827
+ * - Richard S. Davis (1992), CIPM-81/91 saturation vapor pressure & enhancement factor.
+ */
+object CramerAcoustics {
+
+    const val DEFAULT_REF_TEMP_C = 20.0
+    const val DEFAULT_RH_FRACTION = 0.50
+    const val DEFAULT_PRESSURE_PA = 101_325.0
+    const val DEFAULT_CO2_MOLE_FRACTION = 0.00042
+
+    // Cramer (1993) Table I polynomial coefficients a0..a15 (valid 0..30 C, 75..102 kPa)
+    private const val A0 = 331.5024
+    private const val A1 = 0.603055
+    private const val A2 = -0.000528
+    private const val A3 = 51.471935
+    private const val A4 = 0.1495874
+    private const val A5 = -0.000782
+    private const val A6 = -1.82e-7
+    private const val A7 = 3.73e-8
+    private const val A8 = -2.93e-10
+    private const val A9 = -85.20931
+    private const val A10 = -0.228525
+    private const val A11 = 5.91e-5
+    private const val A12 = -2.835149
+    private const val A13 = -2.15e-13
+    private const val A14 = 29.179762
+    private const val A15 = 0.000486
+
+    /** Water vapor mole fraction x_w via Davis (1992) CIPM-81/91 equation. */
+    fun waterVaporMoleFraction(
+        tempC: Double,
+        rhFraction: Double,
+        pressurePa: Double = DEFAULT_PRESSURE_PA
+    ): Double {
+        val tC = tempC.coerceIn(-20.0, 60.0)
+        val rh = rhFraction.coerceIn(0.0, 1.0)
+        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val tK = tC + 273.15
+        val pSv = exp(
+            1.2378847e-5 * tK * tK -
+                1.9121316e-2 * tK +
+                33.93711047 -
+                6.3431645e3 / tK
+        )
+        val fEnh = 1.00062 + 3.14e-8 * p + 5.6e-7 * tC * tC
+        return (rh * fEnh * pSv / p).coerceIn(0.0, 0.25)
+    }
+
+    /** Speed of sound c (m/s) at explicit water-vapor mole fraction x_w (constant composition). */
+    fun speedOfSoundAtFixedXwMps(
+        tempC: Double,
+        xw: Double,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        val t = tempC.coerceIn(-20.0, 60.0)
+        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
+        val xwSafe = xw.coerceIn(0.0, 0.25)
+        return A0 +
+            A1 * t +
+            A2 * t * t +
+            (A3 + A4 * t + A5 * t * t) * xwSafe +
+            (A6 + A7 * t + A8 * t * t) * p +
+            (A9 + A10 * t + A11 * t * t) * xc +
+            A12 * xwSafe * xwSafe +
+            A13 * p * p +
+            A14 * xc * xc +
+            A15 * xwSafe * p * xc
+    }
+
+    /** Speed of sound c (m/s) in moist air using Cramer (1993) 16-term equation. */
+    fun speedOfSoundMps(
+        tempC: Double,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        val xw = waterVaporMoleFraction(tempC, rhFraction, pressurePa)
+        return speedOfSoundAtFixedXwMps(tempC, xw, pressurePa, co2MoleFraction)
+    }
+
+    /**
+     * Exact partial derivative (dc/dT) at fixed water-vapor mole fraction x_w (constant mixing ratio).
+     * At 20 C, 50% RH, 101325 Pa, 420 ppm CO2: 0.585803 m/(s*K).
+     */
+    fun dcDtConstantComposition(
+        tempC: Double,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        val t = tempC.coerceIn(-20.0, 60.0)
+        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
+        val xw = waterVaporMoleFraction(t, rhFraction, p)
+        return A1 + 2.0 * A2 * t +
+            (A4 + 2.0 * A5 * t) * xw +
+            (A7 + 2.0 * A8 * t) * p +
+            (A10 + 2.0 * A11 * t) * xc
+    }
+
+    /**
+     * Phase sensitivity S_phi = |dphi/dT| (rad/K) for path length L (m) and carrier frequency f0 (Hz).
+     * For L = 0.14 m, f0 = 18.0 kHz, T0 = 20 C, 50% RH: S_phi = 0.07839 rad/K (4.49 deg/K).
+     */
+    fun phaseSensitivityRadPerK(
+        pathLengthM: Double,
+        freqHz: Double,
+        refTempC: Double = DEFAULT_REF_TEMP_C,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA
+    ): Double {
+        val c0 = speedOfSoundMps(refTempC, rhFraction, pressurePa)
+        val dcdt = dcDtConstantComposition(refTempC, rhFraction, pressurePa)
+        return (2.0 * PI * freqHz * pathLengthM / (c0 * c0)) * dcdt
+    }
+
+    /** Unambiguous 2*pi phase-wrap temperature span (K). */
+    fun unambiguousSpanK(
+        pathLengthM: Double,
+        freqHz: Double,
+        refTempC: Double = DEFAULT_REF_TEMP_C,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA
+    ): Double {
+        val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
+        return if (s > 1e-12) (2.0 * PI) / s else Double.POSITIVE_INFINITY
+    }
+
+    /**
+     * Convert unwrapped phase shift deltaPhi (rad) to relative temperature change deltaT (K).
+     */
+    fun deltaTFromPhaseShiftRad(
+        deltaPhiRad: Double,
+        pathLengthM: Double,
+        freqHz: Double,
+        refTempC: Double = DEFAULT_REF_TEMP_C,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA
+    ): Double {
+        if (!deltaPhiRad.isFinite()) return 0.0
+        val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
+        return if (s > 1e-12) deltaPhiRad / s else 0.0
+    }
+
+    /**
+     * Expected phase shift (rad) for a temperature change deltaT (K) at constant air composition
+     * (fixed water-vapor mole fraction x_w, matching sensible heating/cooling without moisture injection).
+     */
+    fun expectedPhaseShiftRad(
+        deltaTC: Double,
+        pathLengthM: Double,
+        freqHz: Double,
+        refTempC: Double = DEFAULT_REF_TEMP_C,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA
+    ): Double {
+        val xw = waterVaporMoleFraction(refTempC, rhFraction, pressurePa)
+        val c0 = speedOfSoundAtFixedXwMps(refTempC, xw, pressurePa)
+        val c1 = speedOfSoundAtFixedXwMps(refTempC + deltaTC, xw, pressurePa)
+        return 2.0 * PI * freqHz * pathLengthM * (1.0 / c0 - 1.0 / c1)
+    }
+
+    /** Wrap angle strictly into (-pi, pi]. */
+    fun wrapPhaseRad(angleRad: Double): Double {
+        var a = (angleRad + PI) % (2.0 * PI)
+        if (a <= 0.0) a += 2.0 * PI
+        return a - PI
+    }
+}
+
+/**
+ * Pure-Kotlin coherent I/Q lock-in demodulator for ultrasonic CW interferometry.
+ * Uses continuous wrapped Double phase accumulators (immune to long-run floating-point
+ * precision loss over 10^8+ samples), a Hann window to suppress spectral leakage, and
+ * lock-free AtomicBoolean zero-baseline handoff between UI and audio RX threads.
+ */
+class LockInDemodulator(
+    private val sampleRateHz: Int = 48_000,
+    carrierHz: Double = 18_000.0,
+    private val noiseOffsetHz: Double = 250.0,
+    private val minSnrDb: Double = 14.0,
+    private val maxPhaseStepRad: Double = 1.5
+) {
+    data class FrameResult(
+        val phaseRad: Double,
+        val unwrappedPhaseRad: Double,
+        val deltaPhaseFromZeroRad: Double,
+        val magnitude: Double,
+        val snrDb: Double,
+        val isLocked: Boolean
+    )
+
+    companion object {
+        private const val TWO_PI = 2.0 * PI
+    }
+
+    var carrierFreqHz: Double = carrierHz
+        private set
+
+    // Wrapped Double phase accumulators in [0, 2*pi) for long-run precision stability
+    private var carrierPhaseRad: Double = 0.0
+    private var noiseLowPhaseRad: Double = 0.0
+    private var noiseHighPhaseRad: Double = 0.0
+
+    // Cached Hann window for standard block sizes
+    private var cachedWindowSize: Int = 0
+    private var hannWindow: DoubleArray = DoubleArray(0)
+
+    private var hasLastPhase = false
+    private var lastWrappedPhase = 0.0
+    private var unwrappedPhase = 0.0
+    private var zeroBaselinePhase = Double.NaN
+
+    // Lock-free UI -> RX thread handoff for zero-calibration
+    private val zeroRequested = AtomicBoolean(false)
+
+    // Exponential moving average on I/Q to reject impulse clicks
+    private var emaI = 0.0
+    private var emaQ = 0.0
+    private var emaInit = false
+    private val iqAlpha = 0.35
+
+    fun setCarrierFreq(freqHz: Double) {
+        carrierFreqHz = freqHz
+        reset()
+    }
+
+    /** Thread-safe: may be called from UI thread while RX thread processes blocks. */
+    fun zeroBaseline() {
+        zeroRequested.set(true)
+    }
+
+    fun reset() {
+        carrierPhaseRad = 0.0
+        noiseLowPhaseRad = 0.0
+        noiseHighPhaseRad = 0.0
+        hasLastPhase = false
+        lastWrappedPhase = 0.0
+        unwrappedPhase = 0.0
+        zeroBaselinePhase = Double.NaN
+        zeroRequested.set(false)
+        emaI = 0.0
+        emaQ = 0.0
+        emaInit = false
+    }
+
+    private fun getHannWindow(n: Int): DoubleArray {
+        if (n != cachedWindowSize) {
+            val w = DoubleArray(n)
+            val denom = (n - 1).coerceAtLeast(1).toDouble()
+            for (k in 0 until n) {
+                w[k] = 0.5 * (1.0 - cos(TWO_PI * k / denom))
+            }
+            hannWindow = w
+            cachedWindowSize = n
+        }
+        return hannWindow
+    }
+
+    /**
+     * Process a contiguous block of normalized PCM samples in [-1, 1].
+     * Returns demodulated phase, unwrapped phase, SNR, and lock status.
+     */
+    fun processBlock(samples: DoubleArray, length: Int = samples.size): FrameResult {
+        val n = length.coerceAtMost(samples.size)
+        if (n <= 0) {
+            return FrameResult(0.0, unwrappedPhase, 0.0, 0.0, -100.0, false)
+        }
+
+        val win = getHannWindow(n)
+        val dOmegaC = TWO_PI * carrierFreqHz / sampleRateHz
+        val dOmegaLow = TWO_PI * (carrierFreqHz - noiseOffsetHz) / sampleRateHz
+        val dOmegaHigh = TWO_PI * (carrierFreqHz + noiseOffsetHz) / sampleRateHz
+
+        var pC = carrierPhaseRad
+        var pLow = noiseLowPhaseRad
+        var pHigh = noiseHighPhaseRad
+
+        var sumI = 0.0
+        var sumQ = 0.0
+        var sumNLowI = 0.0
+        var sumNLowQ = 0.0
+        var sumNHighI = 0.0
+        var sumNHighQ = 0.0
+
+        for (k in 0 until n) {
+            val raw = samples[k]
+            val x = if (raw.isFinite()) raw * win[k] else 0.0
+
+            sumI += 4.0 * x * cos(pC)
+            sumQ += -4.0 * x * sin(pC)
+
+            sumNLowI += 4.0 * x * cos(pLow)
+            sumNLowQ += -4.0 * x * sin(pLow)
+
+            sumNHighI += 4.0 * x * cos(pHigh)
+            sumNHighQ += -4.0 * x * sin(pHigh)
+
+            pC += dOmegaC
+            if (pC >= TWO_PI) pC -= TWO_PI * kotlin.math.floor(pC / TWO_PI)
+            pLow += dOmegaLow
+            if (pLow >= TWO_PI) pLow -= TWO_PI * kotlin.math.floor(pLow / TWO_PI)
+            pHigh += dOmegaHigh
+            if (pHigh >= TWO_PI) pHigh -= TWO_PI * kotlin.math.floor(pHigh / TWO_PI)
+        }
+
+        carrierPhaseRad = pC
+        noiseLowPhaseRad = pLow
+        noiseHighPhaseRad = pHigh
+
+        val invN = 1.0 / n
+        val rawI = sumI * invN
+        val rawQ = sumQ * invN
+        val rawMag = hypot(rawI, rawQ)
+
+        val nLowMag = hypot(sumNLowI * invN, sumNLowQ * invN)
+        val nHighMag = hypot(sumNHighI * invN, sumNHighQ * invN)
+        val noiseFloor = (0.5 * (nLowMag + nHighMag)).coerceAtLeast(1e-9)
+
+        val snrDb = if (rawMag < 1e-9) {
+            -100.0
+        } else {
+            20.0 * (ln(rawMag / noiseFloor) / ln(10.0))
+        }
+
+        val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
+
+        if (locked) {
+            if (!emaInit) {
+                emaI = rawI
+                emaQ = rawQ
+                emaInit = true
+            } else {
+                emaI += iqAlpha * (rawI - emaI)
+                emaQ += iqAlpha * (rawQ - emaQ)
+            }
+            val wrapped = atan2(emaQ, emaI)
+            if (!hasLastPhase) {
+                lastWrappedPhase = wrapped
+                unwrappedPhase = wrapped
+                hasLastPhase = true
+            } else {
+                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
+                val clampedDiff = rawDiff.coerceIn(-maxPhaseStepRad, maxPhaseStepRad)
+                unwrappedPhase += clampedDiff
+                lastWrappedPhase = wrapped
+            }
+            if (zeroRequested.compareAndSet(true, false) || zeroBaselinePhase.isNaN()) {
+                zeroBaselinePhase = unwrappedPhase
+            }
+        } else {
+            if (zeroRequested.compareAndSet(true, false)) {
+                zeroBaselinePhase = Double.NaN
+            }
+        }
+
+        val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
+        return FrameResult(
+            phaseRad = lastWrappedPhase,
+            unwrappedPhaseRad = unwrappedPhase,
+            deltaPhaseFromZeroRad = deltaZero,
+            magnitude = rawMag,
+            snrDb = snrDb,
+            isLocked = locked
+        )
+    }
+
+    /** Convenience overload for 16-bit PCM buffers from Android AudioRecord. */
+    fun processPcm16(pcm: ShortArray, length: Int = pcm.size): FrameResult {
+        val n = length.coerceAtMost(pcm.size)
+        val norm = DoubleArray(n) { pcm[it].toDouble() / 32768.0 }
+        return processBlock(norm, n)
+    }
+}

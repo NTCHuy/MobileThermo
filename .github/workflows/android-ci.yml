@@ -1,0 +1,45 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Lint, Verify & Unit Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: chmod +x ./gradlew
+      - run: ./gradlew testDebugUnitTest --stacktrace
+      - run: ./gradlew lintDebug --stacktrace
+      - run: ./gradlew assembleDebug assembleRelease --stacktrace
+      - name: Verify Zero INTERNET Permission in APK
+        run: |
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          if "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: INTERNET permission detected in APK!"
+            exit 1
+          fi
+          "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobilethermo-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,118 @@
+package com.mobilethermo.physics
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ThermalRcModelTest {
+
+    /** Continuous-time 4th-order Runge-Kutta (RK4) step for C_th * dT_b/dt = -(T_b - T_amb)/R_th + P_self. */
+    private fun rk4ThermalStep(
+        tb: Double,
+        tAmb: Double,
+        pSelfW: Double,
+        rTh: Double,
+        tau: Double,
+        dt: Double
+    ): Double {
+        fun deriv(tVal: Double): Double = (-(tVal - tAmb) + rTh * pSelfW) / tau
+        val k1 = deriv(tb)
+        val k2 = deriv(tb + 0.5 * dt * k1)
+        val k3 = deriv(tb + 0.5 * dt * k2)
+        val k4 = deriv(tb + dt * k3)
+        return tb + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    }
+
+    @Test
+    fun batteryCurrentNormalizer_handlesOemUnitsAndLowCurrentIdleEdgeCases() {
+        // Standard AOSP microamps (discharging)
+        val uA = BatteryCurrentNormalizer.normalizeToDischargeMa(-850_000L, BatteryChargeState.DISCHARGING)
+        assertNotNull(uA)
+        assertTrue(uA!!.detectedMicroAmps)
+        assertEquals(850.0, uA.dischargeMa, 0.1)
+
+        // Low-current idle AOSP microamps (5,000 uA = 5.0 mA; must NOT be misclassified as 5,000 mA!)
+        val idleUa = BatteryCurrentNormalizer.normalizeToDischargeMa(-5_000L, BatteryChargeState.DISCHARGING)
+        assertNotNull(idleUa)
+        assertTrue(idleUa!!.detectedMicroAmps)
+        assertEquals(5.0, idleUa.dischargeMa, 0.01)
+
+        // Legacy OEM milliamps
+        val mA = BatteryCurrentNormalizer.normalizeToDischargeMa(-850L, BatteryChargeState.DISCHARGING)
+        assertNotNull(mA)
+        assertFalse(mA!!.detectedMicroAmps)
+        assertEquals(850.0, mA.dischargeMa, 0.1)
+
+        // Explicit forceMicroAmps override for ultra-low sleep current (200 uA = 0.2 mA)
+        val forcedUa = BatteryCurrentNormalizer.normalizeToDischargeMa(
+            rawValue = -200L,
+            chargeState = BatteryChargeState.DISCHARGING,
+            forceMicroAmps = true
+        )
+        assertNotNull(forcedUa)
+        assertTrue(forcedUa!!.detectedMicroAmps)
+        assertEquals(0.2, forcedUa.dischargeMa, 0.001)
+
+        // Charging yields negative discharge current, FULL yields 0.0
+        val chg = BatteryCurrentNormalizer.normalizeToDischargeMa(1_200_000L, BatteryChargeState.CHARGING)
+        assertEquals(-1200.0, chg!!.dischargeMa, 0.1)
+        val full = BatteryCurrentNormalizer.normalizeToDischargeMa(100_000L, BatteryChargeState.FULL)
+        assertEquals(0.0, full!!.dischargeMa, 1e-6)
+        val zero = BatteryCurrentNormalizer.normalizeToDischargeMa(0L, BatteryChargeState.DISCHARGING)
+        assertEquals(0.0, zero!!.dischargeMa, 1e-6)
+
+        // Sentinel values return null
+        assertNull(BatteryCurrentNormalizer.normalizeToDischargeMa(Int.MIN_VALUE.toLong(), BatteryChargeState.DISCHARGING))
+        assertNull(BatteryCurrentNormalizer.normalizeToDischargeMa(Long.MIN_VALUE, BatteryChargeState.DISCHARGING))
+    }
+
+    @Test
+    fun thermalRcKalman_convergesAgainstContinuousRk4PlantStep() {
+        val rTh = 4.2
+        val tau = 900.0
+        val est = ThermalRcKalmanEstimator(nominalRthKPerW = rTh, nominalTauSec = tau)
+
+        var tbTrue = 27.0
+        val pSelf = 1.0
+        val dt = 1.0
+
+        // 1. Steady state at T_amb = 22.8 C (T_b = 27.0 C)
+        repeat(60) {
+            tbTrue = rk4ThermalStep(tbTrue, 22.8, pSelf, rTh, tau, dt)
+            est.update(tbTrue, pSelf, dt, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
+        }
+        assertEquals(22.8, est.tAmbEstC, 0.35)
+
+        // 2. Ambient step to 27.8 C (+5.0 C) integrated via continuous RK4
+        repeat(900) {
+            tbTrue = rk4ThermalStep(tbTrue, 27.8, pSelf, rTh, tau, dt)
+            est.update(tbTrue, pSelf, dt, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
+        }
+        assertTrue("Expected convergence toward 27.8 C, got ${est.tAmbEstC}", est.tAmbEstC > 26.5 && est.tAmbEstC < 29.0)
+        assertTrue("Variance must stay strictly positive and bounded", est.varianceAmbC2 in 1e-6..25.0)
+    }
+
+    @Test
+    fun thermalRcKalman_chargingInflatesVarianceAndHandlesNaNAndReset() {
+        val estIdle = ThermalRcKalmanEstimator()
+        val estChg = ThermalRcKalmanEstimator()
+        repeat(120) {
+            estIdle.update(30.0, 1.0, 1.0, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
+            estChg.update(34.0, 2.2, 1.0, isCharging = true, motionRegime = DeviceMotionRegime.HELD_IN_HAND)
+        }
+        assertTrue(
+            "Charging/hand variance (${estChg.varianceAmbC2}) must exceed idle (${estIdle.varianceAmbC2})",
+            estChg.varianceAmbC2 > estIdle.varianceAmbC2
+        )
+
+        val beforeNaN = estIdle.tAmbEstC
+        val afterNaN = estIdle.update(Double.NaN, 1.0, 1.0, false, DeviceMotionRegime.STATIONARY_FLAT)
+        assertEquals(beforeNaN, afterNaN, 1e-9)
+
+        estIdle.reset()
+        assertTrue(estIdle.tAmbEstC.isNaN())
+    }
+}

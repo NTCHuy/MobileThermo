@@ -1,0 +1,5 @@
+Initial v1.0.0 release:
+- Real-time ultrasonic CW phase interferometry (14.0-19.5 kHz) with Cramer (1993) moist-air physics
+- Joseph-form ZOH Thermal-RC Kalman ambient estimator with OEM battery current normalization
+- IMU motion & posture gating with 450 ms calm-dwell hysteresis
+- Offline-only operation (zero INTERNET permission) and CSV telemetry export

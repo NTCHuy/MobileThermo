@@ -1,0 +1,193 @@
+package com.mobilethermo.engine
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.SystemClock
+import com.mobilethermo.physics.DeviceMotionRegime
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.acos
+import kotlin.math.sqrt
+
+/**
+ * IMU-based Motion & Posture Gating Engine.
+ * Protects the ultrasonic phase interferometer from Doppler/hand-motion artifacts and
+ * classifies device thermal posture (STATIONARY_FLAT, HELD_IN_HAND, IN_MOTION).
+ * Fails closed (gateOpen = false) when no accelerometer/linear-acceleration sensor exists.
+ */
+class MotionGateEngine(context: Context) : SensorEventListener {
+
+    data class MotionReading(
+        val accelVarianceM2S4: Double = 0.0,
+        val gyroNormRadS: Double = 0.0,
+        val tiltDegrees: Double = 0.0,
+        val isAcousticGateOpen: Boolean = false,
+        val regime: DeviceMotionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+        val sensorsAvailable: Boolean = false
+    )
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val _reading = MutableStateFlow(MotionReading())
+    val reading: StateFlow<MotionReading> = _reading.asStateFlow()
+
+    private val windowSize = 25
+    private val window = DoubleArray(windowSize)
+    private var writeIdx = 0
+    private var count = 0
+
+    private val gravity = DoubleArray(3)
+    private var gravityInit = false
+    private var latestGyro = 0.0
+    private var latestTilt = 0.0
+    private var gateOpen = false
+    private var stableSinceMs = 0L
+    private var lastEvalElapsedMs = 0L
+    private var hasMotionSensor = false
+
+    @Synchronized
+    fun start() {
+        resetInternalState()
+        val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        hasMotionSensor = (accel != null || linearAccel != null)
+        gateOpen = hasMotionSensor
+
+        accel?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        linearAccel?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        gyro?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+
+        _reading.value = MotionReading(
+            isAcousticGateOpen = gateOpen,
+            regime = DeviceMotionRegime.STATIONARY_FLAT,
+            sensorsAvailable = hasMotionSensor
+        )
+    }
+
+    @Synchronized
+    fun stop() {
+        sensorManager.unregisterListener(this)
+        resetInternalState()
+    }
+
+    private fun resetInternalState() {
+        window.fill(0.0)
+        writeIdx = 0
+        count = 0
+        gravity.fill(0.0)
+        gravityInit = false
+        latestGyro = 0.0
+        latestTilt = 0.0
+        gateOpen = false
+        stableSinceMs = 0L
+        lastEvalElapsedMs = 0L
+    }
+
+    @Synchronized
+    override fun onSensorChanged(event: SensorEvent) {
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                val ax = event.values[0].toDouble()
+                val ay = event.values[1].toDouble()
+                val az = event.values[2].toDouble()
+                if (!gravityInit) {
+                    gravity[0] = ax; gravity[1] = ay; gravity[2] = az
+                    gravityInit = true
+                } else {
+                    val alpha = 0.85
+                    gravity[0] = alpha * gravity[0] + (1.0 - alpha) * ax
+                    gravity[1] = alpha * gravity[1] + (1.0 - alpha) * ay
+                    gravity[2] = alpha * gravity[2] + (1.0 - alpha) * az
+                }
+                val gNorm = sqrt(gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2])
+                if (gNorm > 1.0) {
+                    val cosTilt = (kotlin.math.abs(gravity[2]) / gNorm).coerceIn(-1.0, 1.0)
+                    latestTilt = Math.toDegrees(acos(cosTilt))
+                }
+                val lx = ax - gravity[0]
+                val ly = ay - gravity[1]
+                val lz = az - gravity[2]
+                pushSample(sqrt(lx * lx + ly * ly + lz * lz))
+                evaluateThrottled()
+            }
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val lx = event.values[0].toDouble()
+                val ly = event.values[1].toDouble()
+                val lz = event.values[2].toDouble()
+                pushSample(sqrt(lx * lx + ly * ly + lz * lz))
+                evaluateThrottled()
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                val gx = event.values[0].toDouble()
+                val gy = event.values[1].toDouble()
+                val gz = event.values[2].toDouble()
+                latestGyro = sqrt(gx * gx + gy * gy + gz * gz)
+                evaluateThrottled()
+            }
+        }
+    }
+
+    private fun pushSample(mag: Double) {
+        window[writeIdx] = mag
+        writeIdx = (writeIdx + 1) % windowSize
+        if (count < windowSize) count++
+    }
+
+    private fun evaluateThrottled() {
+        if (!hasMotionSensor) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastEvalElapsedMs < 20L) return
+        lastEvalElapsedMs = now
+
+        val variance = computeVariance()
+        val g = latestGyro
+
+        val movingNow = (variance > 0.08) || (g > 0.28)
+        val calmNow = (variance < 0.025) && (g < 0.12)
+
+        if (movingNow) {
+            gateOpen = false
+            stableSinceMs = 0L
+        } else if (calmNow && !gateOpen) {
+            if (stableSinceMs == 0L) {
+                stableSinceMs = now
+            } else if (now - stableSinceMs >= 450L) {
+                gateOpen = true
+            }
+        }
+
+        val regime = when {
+            !gateOpen -> DeviceMotionRegime.IN_MOTION
+            latestTilt > 22.0 || g > 0.035 -> DeviceMotionRegime.HELD_IN_HAND
+            else -> DeviceMotionRegime.STATIONARY_FLAT
+        }
+
+        _reading.value = MotionReading(
+            accelVarianceM2S4 = variance,
+            gyroNormRadS = g,
+            tiltDegrees = latestTilt,
+            isAcousticGateOpen = gateOpen,
+            regime = regime,
+            sensorsAvailable = hasMotionSensor
+        )
+    }
+
+    private fun computeVariance(): Double {
+        if (count < 2) return 0.0
+        var sum = 0.0
+        for (i in 0 until count) sum += window[i]
+        val mean = sum / count
+        var sq = 0.0
+        for (i in 0 until count) {
+            val d = window[i] - mean
+            sq += d * d
+        }
+        return sq / count
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+}
