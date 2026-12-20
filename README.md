@@ -113,7 +113,7 @@ cd MobileThermo
 
 ### MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion
 
-*MobileThermo Open-Source Contributors — December 2026*
+*Nguyễn Trần Công Huy — December 2026*
 
 *Repository: [`https://github.com/NTCHuy/MobileThermo`](https://github.com/NTCHuy/MobileThermo)*
 
@@ -252,9 +252,9 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 ## Citation
 
 ```bibtex
-@software{mobilethermo2026,
+@software{nguyen2026mobilethermo,
   title   = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
-  author  = {MobileThermo Open-Source Contributors},
+  author  = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
   year    = {2026},
   version = {1.0.1},
   url     = {https://github.com/NTCHuy/MobileThermo},

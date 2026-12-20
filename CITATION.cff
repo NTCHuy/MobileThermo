@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use MobileThermo or its accompanying technical paper in your research, please cite it using these metadata."
+type: software
+title: "MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion"
+version: "1.0.1"
+date-released: "2026-12-20"
+license: MIT
+repository-code: "https://github.com/NTCHuy/MobileThermo"
+url: "https://github.com/NTCHuy/MobileThermo"
+authors:
+  - family-names: "Nguyễn"
+    given-names: "Trần Công Huy"
+abstract: >-
+  MobileThermo is an open-source, offline-first Android physics instrument
+  (API 24-35) that detects surrounding ambient temperature changes (delta-T)
+  on commodity smartphones using only built-in components: loudspeaker,
+  microphone, battery thermistor, power-management telemetry, and IMU.
+  It fuses continuous-wave near-ultrasonic acoustic phase interferometry
+  (14.0-20.5 kHz, Cramer 1993 moist-air sound speed + Davis 1992 CIPM-81/91
+  vapor model) with a Joseph-form zero-order-hold two-state Thermal-RC
+  Kalman filter and an IMU calm-dwell motion gate.
+keywords:
+  - acoustic thermometry
+  - ultrasonic phase interferometry
+  - smartphone sensing
+  - thermal RC Kalman filter
+  - Cramer speed of sound
+  - ambient temperature
+  - Android
