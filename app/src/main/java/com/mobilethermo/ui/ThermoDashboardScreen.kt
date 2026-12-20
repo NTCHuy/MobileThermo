@@ -17,13 +17,18 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,6 +53,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.mobilethermo.engine.AcousticInterferometerEngine
 import com.mobilethermo.physics.CalibrationDepth
+import com.mobilethermo.physics.DeviceHardwareCatalog
+import com.mobilethermo.physics.DeviceHardwareProfile
 import com.mobilethermo.physics.DriftCalibrator
 import com.mobilethermo.ui.theme.ThermoColors
 import com.mobilethermo.ui.theme.ThermoTypography
@@ -61,7 +68,7 @@ enum class TemperatureUnit(val symbol: String) {
     fun formatDelta(deltaC: Double): String {
         if (!deltaC.isFinite()) return "--"
         val value = if (this == CELSIUS) deltaC else deltaC * 9.0 / 5.0
-        return String.format(Locale.US, "%+.2f", value)
+        return String.format(Locale.US, "%+.1f", value)
     }
 
     fun formatAbsolute(tempC: Double): String {
@@ -107,8 +114,18 @@ data class ThermoUiState(
     val calibrationProgress: Float = 0f,
     val completedCalibrationDepth: CalibrationDepth? = null,
     val appliedDriftRateCPerMin: Double = 0.0,
+    val selectedProfile: DeviceHardwareProfile = DeviceHardwareCatalog.defaultProfile,
+    val availableProfiles: List<DeviceHardwareProfile> = DeviceHardwareCatalog.builtInProfiles,
+    val catalogSyncStatus: CatalogSyncStatus = CatalogSyncStatus.LOCAL,
     val samples: List<WaveformPoint> = emptyList()
 )
+
+enum class CatalogSyncStatus {
+    LOCAL,
+    SYNCING,
+    SYNCED,
+    OFFLINE
+}
 
 @Composable
 fun ThermoDashboardScreen(
@@ -123,11 +140,14 @@ fun ThermoDashboardScreen(
     onStartCalibration: (CalibrationDepth) -> Unit = {},
     onCancelCalibration: () -> Unit = {},
     onClearCalibration: () -> Unit = {},
+    onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
+    onSyncCatalog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var showCalDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeviceDialog by rememberSaveable { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -175,17 +195,16 @@ fun ThermoDashboardScreen(
         modifier = modifier
             .fillMaxSize()
             .background(ThermoColors.Background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
+            .safeDrawingPadding()
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         TopStatusBar(
             state = state,
             onToggleUnit = onToggleUnit,
-            onToggleAcoustic = { requestOrToggleAcoustic(!state.acousticEnabled) },
             onToggleThermalRc = { onThermalRcToggle(!state.thermalRcEnabled) },
-            onOpenCalibration = { showCalDialog = true }
+            onOpenCalibration = { showCalDialog = true },
+            onOpenDevicePicker = { showDeviceDialog = true }
         )
 
         BoxWithConstraints(
@@ -208,17 +227,14 @@ fun ThermoDashboardScreen(
                         HeroTelemetryCard(state = state)
                         MetricStrip2x2(state = state)
                     }
-                    Column(
+                    DualTraceWaveformCard(
+                        samples = state.samples,
+                        unit = state.unit,
+                        fillHeight = true,
                         modifier = Modifier
                             .weight(1f)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        DualTraceWaveformCard(
-                            samples = state.samples,
-                            unit = state.unit
-                        )
-                    }
+                            .fillMaxSize()
+                    )
                 }
             } else {
                 Column(
@@ -264,15 +280,29 @@ fun ThermoDashboardScreen(
             onDismiss = { showCalDialog = false }
         )
     }
+
+    if (showDeviceDialog) {
+        DeviceProfileDialog(
+            selectedProfile = state.selectedProfile,
+            profiles = state.availableProfiles,
+            syncStatus = state.catalogSyncStatus,
+            onSync = onSyncCatalog,
+            onSelect = { profile ->
+                onSelectDeviceProfile(profile)
+                showDeviceDialog = false
+            },
+            onDismiss = { showDeviceDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun TopStatusBar(
     state: ThermoUiState,
     onToggleUnit: () -> Unit,
-    onToggleAcoustic: () -> Unit,
     onToggleThermalRc: () -> Unit,
-    onOpenCalibration: () -> Unit
+    onOpenCalibration: () -> Unit,
+    onOpenDevicePicker: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -363,14 +393,6 @@ private fun TopStatusBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ChannelTogglePill(
-                label = "ACOUSTIC",
-                enabled = state.acousticEnabled,
-                active = state.acousticActive || state.acousticEnabled,
-                activeColor = ThermoColors.CoolingCyan,
-                onClickLabel = if (state.acousticEnabled) "Disable acoustic sensor" else "Enable acoustic sensor",
-                onClick = onToggleAcoustic
-            )
-            ChannelTogglePill(
                 label = if (state.thermalRcEnabled) "BATT ON" else "BATT OFF",
                 enabled = state.thermalRcEnabled,
                 active = state.thermalRcActive,
@@ -388,13 +410,19 @@ private fun TopStatusBar(
                 state.completedCalibrationDepth != null -> ThermoColors.ActiveEmerald
                 else -> ThermoColors.TextSecondary
             }
-            ChannelTogglePill(
+            HudActionPill(
                 label = calLabel,
-                enabled = state.isCalibrating || state.completedCalibrationDepth != null,
-                active = state.isCalibrating || state.completedCalibrationDepth != null,
-                activeColor = calColor,
+                highlighted = state.isCalibrating || state.completedCalibrationDepth != null,
+                accentColor = calColor,
                 onClickLabel = "Configure calibration depth",
                 onClick = onOpenCalibration
+            )
+            HudActionPill(
+                label = state.selectedProfile.shortLabel,
+                highlighted = false,
+                accentColor = ThermoColors.TextPrimary,
+                onClickLabel = "Select phone hardware model",
+                onClick = onOpenDevicePicker
             )
             if (state.hwThermActive) {
                 ChannelPill(
@@ -460,7 +488,7 @@ private fun ChannelTogglePill(
     val bg = if (enabled && active) activeColor.copy(alpha = 0.12f) else ThermoColors.Surface
     Box(
         modifier = Modifier
-            .defaultMinSize(minHeight = 36.dp)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(
                 role = Role.Switch,
@@ -477,7 +505,57 @@ private fun ChannelTogglePill(
                 .clip(RoundedCornerShape(6.dp))
                 .background(bg)
                 .border(1.dp, border, RoundedCornerShape(6.dp))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(fg)
+            )
+            Text(
+                text = label,
+                style = ThermoTypography.Pill,
+                color = fg,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun HudActionPill(
+    label: String,
+    highlighted: Boolean,
+    accentColor: Color,
+    onClickLabel: String,
+    onClick: () -> Unit
+) {
+    val fg = if (highlighted) accentColor else ThermoColors.TextSecondary
+    val border = if (highlighted) accentColor.copy(alpha = 0.55f) else ThermoColors.Border
+    val bg = if (highlighted) accentColor.copy(alpha = 0.12f) else ThermoColors.Surface
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(
+                role = Role.Button,
+                onClickLabel = onClickLabel,
+                onClick = onClick
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = "$onClickLabel: $label"
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(bg)
+                .border(1.dp, border, RoundedCornerShape(6.dp))
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -520,16 +598,27 @@ private fun CalibrationDepthDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "CALIBRATION",
-                    style = ThermoTypography.BrandTitle,
-                    color = ThermoColors.TextPrimary
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "CALIBRATION",
+                        style = ThermoTypography.BrandTitle,
+                        color = ThermoColors.TextPrimary
+                    )
+                    Text(
+                        text = "KEEP FLAT · ROOM STEADY",
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.TextSecondary
+                    )
+                }
                 Box(
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(role = Role.Button, onClick = onDismiss),
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = "Close calibration dialog",
+                            onClick = onDismiss
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -669,23 +758,11 @@ private fun HeroTelemetryCard(state: ThermoUiState) {
                 style = ThermoTypography.MetricLabel,
                 color = ThermoColors.TextSecondary
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (state.isCalibrating) {
-                    Text(
-                        text = "CAL ${DriftCalibrator.formatRemaining(state.calibrationRemainingSec)}",
-                        style = ThermoTypography.Pill,
-                        color = ThermoColors.WarmingAmber
-                    )
-                }
-                Text(
-                    text = "CONF ${state.confidence}%",
-                    style = ThermoTypography.Pill,
-                    color = ThermoColors.TextSecondary
-                )
-            }
+            Text(
+                text = "QUAL ${state.confidence}%",
+                style = ThermoTypography.Pill,
+                color = ThermoColors.TextSecondary
+            )
         }
 
         Row(
@@ -733,7 +810,7 @@ private fun HeroTelemetryCard(state: ThermoUiState) {
                 .clip(RoundedCornerShape(2.dp))
                 .background(ThermoColors.SurfaceElevated)
                 .semantics {
-                    contentDescription = "Confidence ${state.confidence} percent"
+                    contentDescription = "Signal quality ${state.confidence} percent"
                     progressBarRangeInfo = ProgressBarRangeInfo(confFrac, 0f..1f)
                 }
         ) {
@@ -912,5 +989,238 @@ private fun ActionButton(
             softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Composable
+private fun DeviceProfileDialog(
+    selectedProfile: DeviceHardwareProfile,
+    profiles: List<DeviceHardwareProfile>,
+    syncStatus: CatalogSyncStatus,
+    onSync: () -> Unit,
+    onSelect: (DeviceHardwareProfile) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(profiles, query) {
+        val tokens = query.trim().lowercase(Locale.US).split(' ').filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) {
+            profiles
+        } else {
+            profiles.filter { p ->
+                tokens.all { p.searchHaystack.contains(it) }
+            }
+        }
+    }
+
+    val syncLabel = when (syncStatus) {
+        CatalogSyncStatus.SYNCING -> "SYNCING..."
+        CatalogSyncStatus.SYNCED -> "${profiles.size} SYNCED"
+        CatalogSyncStatus.OFFLINE -> "OFFLINE · RETRY"
+        CatalogSyncStatus.LOCAL -> "SYNC GITHUB"
+    }
+    val syncColor = when (syncStatus) {
+        CatalogSyncStatus.SYNCING -> ThermoColors.WarmingAmber
+        CatalogSyncStatus.SYNCED -> ThermoColors.ActiveEmerald
+        CatalogSyncStatus.OFFLINE -> ThermoColors.WarmingAmber
+        CatalogSyncStatus.LOCAL -> ThermoColors.CoolingCyan
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThermoColors.Surface)
+                .border(1.dp, ThermoColors.Border, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "DEVICE MODEL",
+                        style = ThermoTypography.BrandTitle,
+                        color = ThermoColors.TextPrimary
+                    )
+                    Text(
+                        text = selectedProfile.specSummary,
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.ActiveEmerald,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                enabled = syncStatus != CatalogSyncStatus.SYNCING,
+                                role = Role.Button,
+                                onClickLabel = "Sync phone catalog from GitHub",
+                                onClick = onSync
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(syncColor.copy(alpha = 0.12f))
+                                .border(1.dp, syncColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = syncLabel,
+                                style = ThermoTypography.Pill,
+                                color = syncColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "Close device picker",
+                                onClick = onDismiss
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "×",
+                            style = ThermoTypography.MetricValue,
+                            color = ThermoColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            // Minimalist search bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ThermoColors.Background)
+                    .border(1.dp, ThermoColors.Border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "SEARCH ${profiles.size} MODELS...",
+                            style = ThermoTypography.Pill,
+                            color = ThermoColors.TextMuted
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = ThermoTypography.MetricValue.copy(color = ThermoColors.TextPrimary),
+                        cursorBrush = SolidColor(ThermoColors.CoolingCyan),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "Clear search",
+                                onClick = { query = "" }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "×",
+                            style = ThermoTypography.MetricValue,
+                            color = ThermoColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            val catalogOrigin = if (profiles.size > DeviceHardwareCatalog.builtInProfiles.size) {
+                "GITHUB CATALOG"
+            } else {
+                "BUILT-IN CATALOG"
+            }
+            Text(
+                text = if (query.isBlank()) {
+                    "${profiles.size} MODELS · $catalogOrigin"
+                } else {
+                    "${filtered.size} MATCHES"
+                },
+                style = ThermoTypography.Pill,
+                color = ThermoColors.TextMuted
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(filtered, key = { it.id }) { profile ->
+                    val isSelected = profile.id == selectedProfile.id
+                    val border = if (isSelected) ThermoColors.ActiveEmerald.copy(alpha = 0.65f) else ThermoColors.Border
+                    val bg = if (isSelected) ThermoColors.ActiveEmerald.copy(alpha = 0.12f) else ThermoColors.SurfaceElevated
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(bg)
+                            .border(1.dp, border, RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = { onSelect(profile) })
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = profile.displayName,
+                                style = ThermoTypography.MetricValue,
+                                color = if (isSelected) ThermoColors.ActiveEmerald else ThermoColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = profile.specSummary,
+                                style = ThermoTypography.Pill,
+                                color = ThermoColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = profile.brand.uppercase(Locale.US),
+                            style = ThermoTypography.Pill,
+                            color = ThermoColors.TextMuted
+                        )
+                    }
+                }
+            }
+        }
     }
 }

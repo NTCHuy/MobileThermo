@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Resources
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -38,6 +39,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val batteryCurrentMa: Double = 0.0,
         val batteryVoltageV: Double = 0.0,
         val isCharging: Boolean = false,
+        val isAdpfThrottled: Boolean = false,
         val thermalHeadroomStatus: Int = 0,
         val hwAmbientTempC: Double? = null,
         val hwHumidityPercent: Double? = null,
@@ -73,6 +75,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     private var cachedHeadroomNorm: Double = Double.NaN
     private var cachedLightThreshold: Float = 0.85f
     private var headroomThresholdsLoaded: Boolean = false
+    @Volatile private var maxBrightnessScale: Double = detectSystemMaxBrightness()
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -102,6 +105,13 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
+    }
+
+    fun updateThermalProfile(rThKPerW: Double, tauSec: Double) {
+        synchronized(stateLock) {
+            estimator.configureThermalParameters(rThKPerW, tauSec)
+            lastSampleElapsedMs = 0L
         }
     }
 
@@ -180,24 +190,26 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             val absCurrentA = (normCur?.absCurrentMa ?: 0.0) / 1000.0
 
             // Continuous self-heating power across plug/unplug:
-            // Baseline SoC/display power + Joule heating (I^2 * R_int) + charger conversion loss
+            // When discharging with a valid battery current measurement, total battery power (I * V)
+            // already includes display + SoC + radio dissipation (~75% thermalized inside the chassis).
+            // When charging or when current is unavailable, combine display baseline + Joule + charger loss.
             val elecW = absCurrentA * voltageV
             val rIntOhm = 0.08
             val jouleW = absCurrentA * absCurrentA * rIntOhm
             val chargerLossW = if (isCharging) 0.14 * elecW else 0.0
-            val dischargeSysW = if (!isCharging && normCur != null) {
-                (elecW - baselineW).coerceAtLeast(0.0) * 0.65
+            val pSelfW = if (!isCharging && normCur != null && elecW > 0.05) {
+                (0.75 * elecW + jouleW).coerceIn(0.15, 18.0)
             } else {
-                0.0
+                (baselineW + jouleW + chargerLossW).coerceIn(0.05, 18.0)
             }
-            val pSelfW = (baselineW + dischargeSysW + jouleW + chargerLossW).coerceIn(0.05, 18.0)
+            val elevatedSelfHeat = isCharging || adpfSoCSelfHeat
 
             if (snap.tempC.isFinite()) {
                 estimator.update(
                     tbMeasC = snap.tempC,
                     pSelfW = pSelfW,
                     dtSec = dtSec,
-                    isCharging = isCharging || adpfSoCSelfHeat,
+                    isCharging = elevatedSelfHeat,
                     motionRegime = motionRegime
                 )
             }
@@ -209,7 +221,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                 selfHeatPowerW = if (snap.tempC.isFinite()) pSelfW else Double.NaN,
                 batteryCurrentMa = currentMa,
                 batteryVoltageV = voltageV,
-                isCharging = isCharging || adpfSoCSelfHeat,
+                isCharging = isCharging,
+                isAdpfThrottled = adpfSoCSelfHeat,
                 thermalHeadroomStatus = thermalStatus,
                 hwAmbientTempC = hwAmbC,
                 hwHumidityPercent = hwRhPct,
@@ -236,10 +249,28 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         )
     }
 
+    private fun detectSystemMaxBrightness(): Double {
+        return runCatching {
+            val res = Resources.getSystem()
+            val id = res.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android")
+            val maxVal = if (id != 0) res.getInteger(id) else 255
+            maxVal.coerceIn(255, 65_535).toDouble()
+        }.getOrDefault(255.0)
+    }
+
     private fun readScreenBrightnessFraction(): Double {
         return runCatching {
             val b = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-            (b / 255.0).coerceIn(0.0, 1.0)
+            if (b > maxBrightnessScale) {
+                // Adapt to OEMs (e.g. Xiaomi MIUI/HyperOS 0..4095) whose runtime scale exceeds config default
+                maxBrightnessScale = when {
+                    b <= 2_047 -> 2_047.0
+                    b <= 4_095 -> 4_095.0
+                    b <= 16_383 -> 16_383.0
+                    else -> b.toDouble()
+                }
+            }
+            (b / maxBrightnessScale).coerceIn(0.0, 1.0)
         }.getOrDefault(0.5)
     }
 

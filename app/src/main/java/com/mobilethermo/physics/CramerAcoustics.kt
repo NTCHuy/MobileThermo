@@ -1,7 +1,9 @@
 package com.mobilethermo.physics
 
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -204,7 +206,9 @@ class LockInDemodulator(
         val deltaPhaseFromZeroRad: Double,
         val magnitude: Double,
         val snrDb: Double,
-        val isLocked: Boolean
+        val isLocked: Boolean,
+        val glitchRejected: Boolean = false,
+        val zeroGen: Int = 0
     )
 
     companion object {
@@ -223,28 +227,42 @@ class LockInDemodulator(
     private var cachedWindowSize: Int = 0
     private var hannWindow: DoubleArray = DoubleArray(0)
 
+    // Pre-allocated PCM conversion work buffer (avoids per-block GC churn on audio RX thread)
+    private var pcmWorkBuf: DoubleArray = DoubleArray(0)
+
     private var hasLastPhase = false
     private var lastWrappedPhase = 0.0
     private var unwrappedPhase = 0.0
     private var zeroBaselinePhase = Double.NaN
 
-    // Lock-free UI -> RX thread handoff for zero-calibration
-    private val zeroRequested = AtomicBoolean(false)
+    // Lock-free UI -> RX thread handoff with monotonic generation counter (eliminates zero-race step jumps)
+    private val pendingZeroGen = AtomicInteger(0)
+    private var appliedZeroGen: Int = 0
+    private val externalGlitchFlag = AtomicBoolean(false)
 
-    // Exponential moving average on I/Q to reject impulse clicks
+    // Exponential moving average on I/Q and carrier magnitude to reject impulse/multipath glitches
     private var emaI = 0.0
     private var emaQ = 0.0
+    private var emaMag = 0.0
     private var emaInit = false
     private val iqAlpha = 0.35
+    private val magAlpha = 0.15
+    private val maxRelativeMagJump = 0.35
 
     fun setCarrierFreq(freqHz: Double) {
         carrierFreqHz = freqHz
         reset()
     }
 
-    /** Thread-safe: may be called from UI thread while RX thread processes blocks. */
-    fun zeroBaseline() {
-        zeroRequested.set(true)
+    /**
+     * Thread-safe: may be called from UI thread while RX thread processes blocks.
+     * Returns the monotonic zero-generation ID that will appear in [FrameResult.zeroGen] once applied.
+     */
+    fun zeroBaseline(): Int = pendingZeroGen.incrementAndGet()
+
+    /** Flag an external audio glitch (e.g., AudioTrack underrun) so the next block re-anchors without a step jump. */
+    fun markExternalGlitch() {
+        externalGlitchFlag.set(true)
     }
 
     fun reset() {
@@ -255,9 +273,11 @@ class LockInDemodulator(
         lastWrappedPhase = 0.0
         unwrappedPhase = 0.0
         zeroBaselinePhase = Double.NaN
-        zeroRequested.set(false)
+        appliedZeroGen = pendingZeroGen.get()
+        externalGlitchFlag.set(false)
         emaI = 0.0
         emaQ = 0.0
+        emaMag = 0.0
         emaInit = false
     }
 
@@ -342,14 +362,21 @@ class LockInDemodulator(
 
         val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
 
+        var glitchRejected = externalGlitchFlag.getAndSet(false)
+        val targetZeroGen = pendingZeroGen.get()
         if (locked) {
-            if (!emaInit) {
+            val magJump = emaInit && emaMag > 1e-6 && (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
+            if (magJump) glitchRejected = true
+
+            if (!emaInit || glitchRejected) {
                 emaI = rawI
                 emaQ = rawQ
+                emaMag = if (!emaInit) rawMag else (emaMag + magAlpha * (rawMag - emaMag))
                 emaInit = true
             } else {
                 emaI += iqAlpha * (rawI - emaI)
                 emaQ += iqAlpha * (rawQ - emaQ)
+                emaMag += magAlpha * (rawMag - emaMag)
             }
             val wrapped = atan2(emaQ, emaI)
             if (!hasLastPhase) {
@@ -358,16 +385,23 @@ class LockInDemodulator(
                 hasLastPhase = true
             } else {
                 val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                val clampedDiff = rawDiff.coerceIn(-maxPhaseStepRad, maxPhaseStepRad)
-                unwrappedPhase += clampedDiff
-                lastWrappedPhase = wrapped
+                if (glitchRejected || abs(rawDiff) > maxPhaseStepRad) {
+                    // Reject underrun/multipath phase discontinuity instead of baking in a permanent step
+                    glitchRejected = true
+                    lastWrappedPhase = wrapped
+                } else {
+                    unwrappedPhase += rawDiff
+                    lastWrappedPhase = wrapped
+                }
             }
-            if (zeroRequested.compareAndSet(true, false) || zeroBaselinePhase.isNaN()) {
+            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
                 zeroBaselinePhase = unwrappedPhase
+                appliedZeroGen = targetZeroGen
             }
         } else {
-            if (zeroRequested.compareAndSet(true, false)) {
+            if (appliedZeroGen != targetZeroGen) {
                 zeroBaselinePhase = Double.NaN
+                appliedZeroGen = targetZeroGen
             }
         }
 
@@ -378,14 +412,22 @@ class LockInDemodulator(
             deltaPhaseFromZeroRad = deltaZero,
             magnitude = rawMag,
             snrDb = snrDb,
-            isLocked = locked
+            isLocked = locked,
+            glitchRejected = glitchRejected,
+            zeroGen = appliedZeroGen
         )
     }
 
-    /** Convenience overload for 16-bit PCM buffers from Android AudioRecord. */
+    /** Convenience overload for 16-bit PCM buffers from Android AudioRecord (zero per-block allocation). */
     fun processPcm16(pcm: ShortArray, length: Int = pcm.size): FrameResult {
         val n = length.coerceAtMost(pcm.size)
-        val norm = DoubleArray(n) { pcm[it].toDouble() / 32768.0 }
+        if (pcmWorkBuf.size < n) {
+            pcmWorkBuf = DoubleArray(n)
+        }
+        val norm = pcmWorkBuf
+        for (i in 0 until n) {
+            norm[i] = pcm[i].toDouble() / 32768.0
+        }
         return processBlock(norm, n)
     }
 }

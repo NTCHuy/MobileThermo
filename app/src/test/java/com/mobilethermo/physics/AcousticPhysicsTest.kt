@@ -188,4 +188,75 @@ class AcousticPhysicsTest {
         assertFalse(res.isLocked)
         assertEquals(-100.0, res.snrDb, 1e-6)
     }
+
+    @Test
+    fun lockInDemodulator_rejectsUnderrunPhaseJumpWithoutPermanentStep() {
+        val demod = LockInDemodulator(sampleRateHz = fs, carrierHz = fc)
+        var samplePos = 0L
+        val basePhase = 0.25
+        repeat(8) {
+            demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase))
+            samplePos += blockN
+        }
+        demod.zeroBaseline()
+        demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase))
+        samplePos += blockN
+
+        // Simulate a 1-sample audio underrun (~2.36 rad step) flagged externally
+        demod.markExternalGlitch()
+        val glitchRes = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 2.36))
+        samplePos += blockN
+        assertTrue(glitchRes.glitchRejected)
+        assertEquals(0.0, glitchRes.deltaPhaseFromZeroRad, 0.05)
+
+        // Subsequent steady blocks at the shifted clock phase remain anchored near 0
+        val afterRes = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 2.36))
+        assertEquals(0.0, afterRes.deltaPhaseFromZeroRad, 0.08)
+    }
+
+    @Test
+    fun lockInDemodulator_rejectsSuddenMultipathAmplitudeJump() {
+        val demod = LockInDemodulator(sampleRateHz = fs, carrierHz = fc)
+        var samplePos = 0L
+        val basePhase = 0.4
+        repeat(10) {
+            demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+            samplePos += blockN
+        }
+        demod.zeroBaseline()
+        demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+        samplePos += blockN
+
+        // Nearby object/hand doubles carrier amplitude and shifts phase by 0.6 rad
+        val mpRes = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 0.6, amp = 0.95))
+        assertTrue(mpRes.glitchRejected)
+        assertEquals(0.0, mpRes.deltaPhaseFromZeroRad, 0.05)
+    }
+
+    @Test
+    fun lockInDemodulator_zeroBaselineAdvancesMonotonicGenerationAndReusesPcmBuffer() {
+        val demod = LockInDemodulator(sampleRateHz = fs, carrierHz = fc)
+        var samplePos = 0L
+        val pcm = ShortArray(blockN)
+        val omega = 2.0 * PI * fc / fs
+
+        fun fillPcm(phaseRad: Double) {
+            for (k in 0 until blockN) {
+                val s = 0.5 * cos(omega * (samplePos + k).toDouble() + phaseRad)
+                pcm[k] = (s * 32767.0).toInt().toShort()
+            }
+            samplePos += blockN
+        }
+
+        fillPcm(0.2)
+        val r0 = demod.processPcm16(pcm)
+        assertEquals(0, r0.zeroGen)
+
+        val gen1 = demod.zeroBaseline()
+        assertEquals(1, gen1)
+        fillPcm(0.2)
+        val r1 = demod.processPcm16(pcm)
+        assertEquals(1, r1.zeroGen)
+        assertEquals(0.0, r1.deltaPhaseFromZeroRad, 1e-6)
+    }
 }

@@ -47,6 +47,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     private var stableSinceMs = 0L
     private var lastEvalElapsedMs = 0L
     private var hasMotionSensor = false
+    private var hasLinearAccel = false
 
     @Synchronized
     fun start() {
@@ -54,19 +55,21 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        hasLinearAccel = (linearAccel != null)
         hasMotionSensor = (accel != null || linearAccel != null)
-        gateOpen = hasMotionSensor
+        // Fail closed until real IMU samples arrive and confirm stillness for 450 ms
+        gateOpen = false
 
         accel?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         linearAccel?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         gyro?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
 
         _reading.value = MotionReading(
-            accelVarianceM2S4 = if (hasMotionSensor) 0.0 else Double.NaN,
-            gyroNormRadS = if (hasMotionSensor) 0.0 else Double.NaN,
-            tiltDegrees = if (hasMotionSensor) 0.0 else Double.NaN,
-            isAcousticGateOpen = gateOpen,
-            regime = if (hasMotionSensor) DeviceMotionRegime.STATIONARY_FLAT else DeviceMotionRegime.IN_MOTION,
+            accelVarianceM2S4 = Double.NaN,
+            gyroNormRadS = Double.NaN,
+            tiltDegrees = Double.NaN,
+            isAcousticGateOpen = false,
+            regime = DeviceMotionRegime.IN_MOTION,
             sensorsAvailable = hasMotionSensor
         )
     }
@@ -111,10 +114,14 @@ class MotionGateEngine(context: Context) : SensorEventListener {
                     val cosTilt = (kotlin.math.abs(gravity[2]) / gNorm).coerceIn(-1.0, 1.0)
                     latestTilt = Math.toDegrees(acos(cosTilt))
                 }
-                val lx = ax - gravity[0]
-                val ly = ay - gravity[1]
-                val lz = az - gravity[2]
-                pushSample(sqrt(lx * lx + ly * ly + lz * lz))
+                // Only push high-pass accel samples when TYPE_LINEAR_ACCELERATION is unavailable;
+                // interleaving both sensors into one ring buffer injects bimodal variance.
+                if (!hasLinearAccel) {
+                    val lx = ax - gravity[0]
+                    val ly = ay - gravity[1]
+                    val lz = az - gravity[2]
+                    pushSample(sqrt(lx * lx + ly * ly + lz * lz))
+                }
                 evaluateThrottled()
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
@@ -141,7 +148,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     }
 
     private fun evaluateThrottled() {
-        if (!hasMotionSensor) return
+        if (!hasMotionSensor || count < 5) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastEvalElapsedMs < 20L) return
         lastEvalElapsedMs = now

@@ -6,6 +6,9 @@ import android.graphics.Canvas
 import android.os.BatteryManager
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,6 +19,7 @@ import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -65,24 +69,24 @@ class ZeroSensorDriftScreenshotTest {
     }
 
     @Test
-    fun scenarioA_pureZeroSensorVm_sequentialScreenshots() {
+    fun scenarioA_pureZeroSensorVm_failsClosedWithZeroFakeData() {
         val vm = ViewModelProvider(composeRule.activity)[MobileThermoViewModel::class.java]
-        println("=== SCENARIO A: PURE ZERO-SENSOR ANDROID VM (NO BATTERY BROADCAST, NO IMU, NO MIC) ===")
+        Thread.sleep(700)
+        captureScreenshot("A_01_zero_sensor.png", "A zero-sensor", vm)
 
-        captureScreenshot("A_01_t0s.png", "A t=0s", vm)
-        Thread.sleep(2500)
-        captureScreenshot("A_02_t2.5s.png", "A t=2.5s", vm)
-        Thread.sleep(3500)
-        captureScreenshot("A_03_t6s.png", "A t=6s", vm)
-        Thread.sleep(4000)
-        captureScreenshot("A_04_t10s.png", "A t=10s", vm)
+        val state = vm.uiState.value
+        assertTrue("Expected NaN deltaTC with zero sensors, got ${state.deltaTC}", state.deltaTC.isNaN())
+        assertTrue("Expected NaN ambientTempC with zero sensors, got ${state.ambientTempC}", state.ambientTempC.isNaN())
+        assertTrue("Expected NaN batteryTempC with zero sensors, got ${state.batteryTempC}", state.batteryTempC.isNaN())
+        assertTrue("Expected NaN imuVariance with zero sensors, got ${state.imuVariance}", state.imuVariance.isNaN())
+        assertFalse("Motion gate must fail closed when no IMU exists", state.isStationary)
+        assertEquals(0, state.confidence)
     }
 
     @Test
-    fun scenarioB_staticEmulatorBattery_noImuNoMic_sequentialScreenshots() {
+    fun scenarioB_staticEmulatorBattery_noImuNoMic_staysStableWithHonestUncertainty() {
         val app = composeRule.activity.application
         val vm = ViewModelProvider(composeRule.activity)[MobileThermoViewModel::class.java]
-        println("=== SCENARIO B: STATIC EMULATOR BATTERY (25.0C, 4.2V, 0mA, DISCHARGING, NO IMU, NO MIC) ===")
 
         // Send a realistic Android Emulator sticky ACTION_BATTERY_CHANGED intent
         val batteryIntent = Intent(Intent.ACTION_BATTERY_CHANGED).apply {
@@ -96,13 +100,14 @@ class ZeroSensorDriftScreenshotTest {
         app.sendStickyBroadcast(batteryIntent)
         Shadows.shadowOf(app.mainLooper).idle()
 
-        Thread.sleep(700)
-        captureScreenshot("B_01_t0.7s.png", "B t=0.7s", vm)
-        Thread.sleep(2500)
-        captureScreenshot("B_02_t3.2s.png", "B t=3.2s", vm)
-        Thread.sleep(3500)
-        captureScreenshot("B_03_t6.7s.png", "B t=6.7s", vm)
-        Thread.sleep(4000)
-        captureScreenshot("B_04_t10.7s.png", "B t=10.7s", vm)
+        Thread.sleep(1_200)
+        captureScreenshot("B_01_static_battery.png", "B static-battery", vm)
+
+        val state = vm.uiState.value
+        assertEquals(25.0, state.batteryTempC, 0.05)
+        assertTrue("Expected finite ambientTempC from battery RC", state.ambientTempC.isFinite())
+        assertTrue("Expected honest U_95 >= 1.35 C from battery RC alone, got ${state.uncertainty95C}", state.uncertainty95C >= 1.35)
+        assertTrue("Expected stable deltaTC near 0 on static battery, got ${state.deltaTC}", state.deltaTC.isFinite() && abs(state.deltaTC) < 0.25)
+        assertFalse("Motion gate must fail closed with no IMU", state.isStationary)
     }
 }

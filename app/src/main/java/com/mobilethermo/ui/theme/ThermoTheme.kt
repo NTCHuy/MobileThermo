@@ -19,7 +19,7 @@ object ThermoColors {
 
     val TextPrimary = Color(0xFFF1F5F9)
     val TextSecondary = Color(0xFF94A3B8)
-    val TextMuted = Color(0xFF64748B)
+    val TextMuted = Color(0xFF7B8EA8)
 
     val NeutralWhite = Color(0xFFF8FAFC)
     val CoolingCyan = Color(0xFF38BDF8)

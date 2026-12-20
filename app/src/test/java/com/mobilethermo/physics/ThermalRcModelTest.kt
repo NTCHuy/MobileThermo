@@ -129,4 +129,25 @@ class ThermalRcModelTest {
         val drift = kotlin.math.abs(latest - t0)
         assertTrue("Expected < 1.0 C drift from 0.2 C battery step, got $drift C", drift < 1.0)
     }
+
+    @Test
+    fun thermalRcKalman_boundsColdStartFastChargeAndPreservesHandRth() {
+        val estFastCharge = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
+        val initAmb = estFastCharge.update(
+            tbMeasC = 34.0,
+            pSelfW = 7.0,
+            dtSec = 0.5,
+            isCharging = true,
+            motionRegime = DeviceMotionRegime.STATIONARY_FLAT
+        )
+        // Must not subtract 4.6 * 7.0 = 32.2 C and initialize at 1.8 C indoors
+        assertTrue("Expected bounded cold-start fast-charge T_amb >= 27 C, got $initAmb", initAmb >= 27.0)
+        assertTrue("Expected inflated charging variance >= 9.0, got ${estFastCharge.varianceAmbC2}", estFastCharge.varianceAmbC2 >= 9.0)
+
+        val estFlat = ThermalRcKalmanEstimator(nominalRthKPerW = 4.2, nominalTauSec = 900.0)
+        val estHand = ThermalRcKalmanEstimator(nominalRthKPerW = 4.2, nominalTauSec = 900.0)
+        val flatInit = estFlat.update(30.0, 1.0, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT)
+        val handInit = estHand.update(30.0, 1.0, 0.5, false, DeviceMotionRegime.HELD_IN_HAND)
+        assertEquals("HELD_IN_HAND must not artificially shrink R_th", flatInit, handInit, 1e-6)
+    }
 }

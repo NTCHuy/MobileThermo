@@ -52,7 +52,8 @@ fun DualTraceWaveformCard(
     samples: List<WaveformPoint>,
     unit: TemperatureUnit,
     modifier: Modifier = Modifier,
-    windowMs: Long = 60_000L
+    windowMs: Long = 60_000L,
+    fillHeight: Boolean = false
 ) {
     val stats = remember(samples, unit, windowMs) {
         val latestTs = samples.lastOrNull()?.timestampMs ?: 0L
@@ -93,10 +94,19 @@ fun DualTraceWaveformCard(
     val maxAbs = stats.second.third
     val snrMin = stats.third.first
     val snrMax = stats.third.second
+    val hasSnr = remember(visible) { visible.any { it.snrDb?.isFinite() == true } }
 
     val deltaPath = remember { Path() }
     val fillPath = remember { Path() }
     val snrPath = remember { Path() }
+
+    val lastVal = visible.lastOrNull { it.deltaTC.isFinite() }?.deltaTC ?: 0.0
+    val traceColor = when {
+        visible.none { it.deltaTC.isFinite() } -> ThermoColors.CoolingCyan
+        abs(lastVal) < 0.05 -> ThermoColors.NeutralWhite
+        lastVal > 0.0 -> ThermoColors.WarmingAmber
+        else -> ThermoColors.CoolingCyan
+    }
 
     val latestDeltaText = visible.lastOrNull()?.let { unit.formatDelta(it.deltaTC) } ?: "--"
     val latestSnrText = visible.lastOrNull()?.snrDb?.takeIf { it.isFinite() }
@@ -123,7 +133,7 @@ fun DualTraceWaveformCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                LegendDot("ΔT", ThermoColors.CoolingCyan)
+                LegendDot("ΔT", traceColor)
                 LegendDot("SNR", ThermoColors.SnrTrace)
             }
             Text(
@@ -136,7 +146,7 @@ fun DualTraceWaveformCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp),
+                .then(if (fillHeight) Modifier.weight(1f) else Modifier.height(160.dp)),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Column(
@@ -166,12 +176,17 @@ fun DualTraceWaveformCard(
                 )
             }
 
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(vertical = 6.dp)
+            ) {
                 val w = size.width
                 val h = size.height
                 val midY = h / 2f
 
-                // Gridlines
+                // Gridlines aligned to +50%, 0%, -50% of maxAbs
                 for (frac in GRID_FRACTIONS) {
                     val y = h * frac
                     drawLine(
@@ -199,7 +214,7 @@ fun DualTraceWaveformCard(
                     val v = if (unit == TemperatureUnit.CELSIUS) p.deltaTC else p.deltaTC * 9.0 / 5.0
                     if (v.isFinite()) {
                         val normY = (v / maxAbs).toFloat().coerceIn(-1f, 1f)
-                        val y = midY - normY * (h * 0.44f)
+                        val y = midY - normY * midY
                         if (firstDelta) {
                             deltaPath.moveTo(x, y)
                             fillPath.moveTo(x, midY)
@@ -217,7 +232,7 @@ fun DualTraceWaveformCard(
                     if (s != null && s.isFinite()) {
                         val snrSpan = max(1.0, snrMax - snrMin)
                         val sNorm = ((s - snrMin) / snrSpan).toFloat().coerceIn(0f, 1f)
-                        val sy = h - (sNorm * h * 0.85f + h * 0.08f)
+                        val sy = h - (sNorm * h)
                         if (firstSnr) {
                             snrPath.moveTo(x, sy)
                             firstSnr = false
@@ -236,25 +251,18 @@ fun DualTraceWaveformCard(
                     )
                 }
 
-                // Delta-T primary trace + subtle zero-anchored gradient fill
+                // Delta-T primary trace + symmetric zero-centered gradient fill
                 if (!firstDelta) {
                     fillPath.lineTo(lastDeltaX, midY)
                     fillPath.lineTo(firstDeltaX, midY)
                     fillPath.close()
 
-                    val lastVal = visible.lastOrNull { it.deltaTC.isFinite() }?.deltaTC ?: 0.0
-                    val traceColor = when {
-                        abs(lastVal) < 0.05 -> ThermoColors.NeutralWhite
-                        lastVal > 0.0 -> ThermoColors.WarmingAmber
-                        else -> ThermoColors.CoolingCyan
-                    }
                     drawPath(
                         path = fillPath,
                         brush = Brush.verticalGradient(
-                            colors = listOf(
-                                traceColor.copy(alpha = 0.22f),
-                                traceColor.copy(alpha = 0.0f)
-                            ),
+                            0.0f to traceColor.copy(alpha = 0.22f),
+                            0.5f to traceColor.copy(alpha = 0.02f),
+                            1.0f to traceColor.copy(alpha = 0.22f),
                             startY = 0f,
                             endY = h
                         )
@@ -270,12 +278,35 @@ fun DualTraceWaveformCard(
                     )
                 }
             }
+
+            if (hasSnr) {
+                Column(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.0fdB", snrMax),
+                        style = ThermoTypography.AxisLabel,
+                        color = ThermoColors.SnrTrace,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.0fdB", snrMin),
+                        style = ThermoTypography.AxisLabel,
+                        color = ThermoColors.SnrTrace.copy(alpha = 0.7f),
+                        maxLines = 1
+                    )
+                }
+            }
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 54.dp),
+                .padding(start = 54.dp, end = if (hasSnr) 40.dp else 0.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text("-60s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)

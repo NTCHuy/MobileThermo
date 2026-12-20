@@ -29,11 +29,15 @@ jobs:
       - run: ./gradlew testDebugUnitTest --stacktrace
       - run: ./gradlew lintDebug --stacktrace
       - run: ./gradlew assembleDebug assembleRelease --stacktrace
-      - name: Verify Zero INTERNET Permission in APK
+      - name: Verify Strict Permission Allowlist in APK
         run: |
           AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
-          if "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | grep -q "android.permission.INTERNET"; then
-            echo "ERROR: INTERNET permission detected in APK!"
+          PERMS=$("$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | grep "^uses-permission:" || true)
+          echo "$PERMS"
+          UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "ERROR: Unexpected permission outside allowlist detected in APK:"
+            echo "$UNEXPECTED"
             exit 1
           fi
           "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 20

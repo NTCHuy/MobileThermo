@@ -1,0 +1,5 @@
+v1.0.1 release:
+- Slim built-in offline device catalog (12 popular models, defaulting to Redmi Note 13)
+- Optional HTTPS GitHub sync to expand to 4,937 verified Android phones across 109 brands
+- Searchable in-app Device Model picker with local caching
+- Acoustic glitch rejection, stationary drift calibration, and keep-screen-on

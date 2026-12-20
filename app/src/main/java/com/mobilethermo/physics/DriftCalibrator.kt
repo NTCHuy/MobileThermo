@@ -2,6 +2,7 @@ package com.mobilethermo.physics
 
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -19,7 +20,30 @@ data class CalibrationResult(
     val residualSigmaC: Double,
     val sampleCount: Int,
     val acousticMode: Boolean
-)
+) {
+    /**
+     * Smoothly tapered drift increment (degC) over [dtSec] at [elapsedSinceCalSec] after calibration.
+     * Exponentially decays the learned slope with time constant tau = max(depth.durationSec, 300 s)
+     * so a short thermal-soak slope cannot extrapolate linearly forever into a fake warming ramp.
+     */
+    fun taperedDriftStepC(dtSec: Double, elapsedSinceCalSec: Double): Double {
+        if (!dtSec.isFinite() || !elapsedSinceCalSec.isFinite() || dtSec <= 0.0) return 0.0
+        val tauSec = max(depth.durationSec.toDouble(), 300.0)
+        val t = elapsedSinceCalSec.coerceAtLeast(0.0)
+        return driftRateCPerSec * exp(-t / tauSec) * dtSec
+    }
+
+    /**
+     * Smoothly tapered cumulative drift offset (degC) at [elapsedSinceCalSec] after calibration:
+     * integral_0^t driftRate * exp(-u / tau) du = driftRate * tau * (1 - exp(-t / tau)).
+     */
+    fun taperedCumulativeOffsetC(elapsedSinceCalSec: Double): Double {
+        if (!elapsedSinceCalSec.isFinite()) return 0.0
+        val tauSec = max(depth.durationSec.toDouble(), 300.0)
+        val t = elapsedSinceCalSec.coerceAtLeast(0.0)
+        return driftRateCPerSec * tauSec * (1.0 - exp(-t / tauSec))
+    }
+}
 
 /**
  * Pure-Kotlin stationary linear-drift calibrator using shifted-origin Ordinary Least Squares (OLS).
@@ -120,23 +144,28 @@ class DriftCalibrator(
 
     fun finish(): CalibrationResult? {
         val depth = activeDepth ?: return null
-        val (slope, sigma) = computeOlsFit()
+        val fit = computeOlsFit()
+        val count = n
+        isRunning = false
+        activeDepth = null
+        resetAccumulators()
+        if (fit == null) {
+            return null
+        }
+        val (slope, sigma) = fit
         val result = CalibrationResult(
             depth = depth,
             driftRateCPerSec = slope,
             residualSigmaC = sigma,
-            sampleCount = n,
+            sampleCount = count,
             acousticMode = activeAcousticMode
         )
         completedResult = result
-        isRunning = false
-        activeDepth = null
-        resetAccumulators()
         return result
     }
 
-    private fun computeOlsFit(): Pair<Double, Double> {
-        if (n < minSamplesForSlope) return 0.0 to Double.NaN
+    private fun computeOlsFit(): Pair<Double, Double>? {
+        if (n < minSamplesForSlope) return null
         val nd = n.toDouble()
         val meanT = sumT / nd
         val meanY = sumY / nd
@@ -144,7 +173,7 @@ class DriftCalibrator(
         val sTY = sumTY - nd * meanT * meanY
         val sYY = sumYY - nd * meanY * meanY
 
-        if (sTT <= 1.0) return 0.0 to Double.NaN
+        if (sTT <= 1.0) return null
 
         val rawSlope = sTY / sTT
         val clampedSlope = if (rawSlope.isFinite()) {

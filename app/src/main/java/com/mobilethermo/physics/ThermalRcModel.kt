@@ -64,8 +64,8 @@ object BatteryCurrentNormalizer {
  * Uses Joseph-form covariance update for guaranteed positive semi-definiteness.
  */
 class ThermalRcKalmanEstimator(
-    private val nominalRthKPerW: Double = 4.2,
-    private val nominalTauSec: Double = 900.0,
+    private var nominalRthKPerW: Double = 4.2,
+    private var nominalTauSec: Double = 900.0,
     private val processNoiseTbC2PerSec: Double = 5e-4,
     private val processNoiseTambC2PerSec: Double = 6e-5,
     private val measNoiseBaseC2: Double = 0.16
@@ -83,6 +83,12 @@ class ThermalRcKalmanEstimator(
     private var p01 = 0.0
     private var p11 = 9.0
     private var lastTbMeas = Double.NaN
+
+    fun configureThermalParameters(rThKPerW: Double, tauSec: Double) {
+        if (rThKPerW.isFinite()) nominalRthKPerW = rThKPerW.coerceIn(1.5, 10.0)
+        if (tauSec.isFinite()) nominalTauSec = tauSec.coerceIn(120.0, 3600.0)
+        reset()
+    }
 
     fun reset() {
         tbEstC = Double.NaN
@@ -107,24 +113,28 @@ class ThermalRcKalmanEstimator(
         val dt = dtSec.coerceIn(0.05, 120.0)
         val pSafe = if (pSelfW.isFinite()) pSelfW.coerceIn(0.0, 25.0) else 0.0
 
+        // Hand contact conducts ~34 C heat INTO the chassis rather than improving ambient air cooling;
+        // only IN_MOTION airflow increases convective coupling to ambient air.
         val rTh = when (motionRegime) {
             DeviceMotionRegime.STATIONARY_FLAT -> nominalRthKPerW
-            DeviceMotionRegime.HELD_IN_HAND -> nominalRthKPerW * 0.85
-            DeviceMotionRegime.IN_MOTION -> nominalRthKPerW * 0.70
+            DeviceMotionRegime.HELD_IN_HAND -> nominalRthKPerW
+            DeviceMotionRegime.IN_MOTION -> nominalRthKPerW * 0.80
         }
         val tau = when (motionRegime) {
             DeviceMotionRegime.STATIONARY_FLAT -> nominalTauSec
-            DeviceMotionRegime.HELD_IN_HAND -> nominalTauSec * 0.85
-            DeviceMotionRegime.IN_MOTION -> nominalTauSec * 0.70
+            DeviceMotionRegime.HELD_IN_HAND -> nominalTauSec
+            DeviceMotionRegime.IN_MOTION -> nominalTauSec * 0.80
         }
 
         if (tbEstC.isNaN()) {
             tbEstC = tbMeasC
-            tAmbEstC = tbMeasC - rTh * pSafe
+            // Bound initial steady-state subtraction so cold-start during fast charging cannot underflow T_amb
+            val maxInitOffset = if (isCharging) 6.0 else 10.0
+            tAmbEstC = tbMeasC - (rTh * pSafe).coerceIn(0.0, maxInitOffset)
             lastTbMeas = tbMeasC
             p00 = 0.25
             p01 = 0.05
-            p11 = 4.0
+            p11 = if (isCharging) 9.0 else 4.0
             varianceAmbC2 = p11
             return tAmbEstC
         }
@@ -141,13 +151,20 @@ class ThermalRcKalmanEstimator(
 
         // Covariance predict: P^- = F P F^T + Q
         val q0 = processNoiseTbC2PerSec * dt
-        val q1 = processNoiseTambC2PerSec * dt * (if (isCharging) 3.0 else 1.0)
+        val q1Scale = when {
+            isCharging -> 3.0
+            motionRegime == DeviceMotionRegime.HELD_IN_HAND -> 2.0
+            else -> 1.0
+        }
+        val q1 = processNoiseTambC2PerSec * dt * q1Scale
         val pp00 = a * a * p00 + 2.0 * a * b * p01 + b * b * p11 + q0
         val pp01 = a * p01 + b * p11
         val pp11 = (p11 + q1).coerceAtMost(25.0)
 
-        // Measurement noise inflation during charging or hand-holding
-        var rMeas = measNoiseBaseC2
+        // Measurement noise scaled by battery-broadcast correlation time (~5 s) to prevent
+        // covariance collapse from polling quantized 0.1 C battery telemetry at 2 Hz,
+        // plus inflation during charging or hand contact.
+        var rMeas = measNoiseBaseC2 * (5.0 / dt).coerceAtLeast(1.0)
         if (isCharging) rMeas *= 6.0
         if (motionRegime == DeviceMotionRegime.HELD_IN_HAND) rMeas *= 4.0
 
@@ -171,7 +188,8 @@ class ThermalRcKalmanEstimator(
         p11 = newP11.coerceIn(1e-6, 25.0)
         val maxOffDiag = 0.999999 * sqrt(p00 * p11)
         p01 = newP01.coerceIn(-maxOffDiag, maxOffDiag)
-        varianceAmbC2 = p11
+        // Include irreducible uncalibrated R_th / P_self model variance (~0.75 K 1-sigma -> 0.56 K^2)
+        varianceAmbC2 = (p11 + 0.56).coerceAtMost(25.0)
 
         return tAmbEstC
     }
@@ -321,21 +339,22 @@ class SensorFusionFilter {
         }
         wasAcousticActive = acousticUsable
 
-        // 2. Slow Thermal-RC measurement update (high R when acoustic is locked, smooth ramp on unlock)
+        // 2. Slow Thermal-RC measurement update (scaled by 10 s correlation time to prevent 2 Hz covariance collapse)
         if (rcValid) {
-            val rRc = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.25, 16.0) else 4.0
-            val effectiveR = rRc * (1.0 + 19.0 * acousticBlend)
+            val rRc = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.56, 16.0) else 4.0
+            val corrScale = (10.0 / dt).coerceAtLeast(1.0)
+            val effectiveR = rRc * corrScale * (1.0 + 19.0 * acousticBlend)
             val k = pAmb / (pAmb + effectiveR)
             fusedAmbC += k * (rcAmbientC - fusedAmbC)
-            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(0.01)
+            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(0.49) // >= 0.70 K 1-sigma uncalibrated battery-RC floor
         }
 
-        // 3. Optional Hardware Ambient Thermistor anchor
+        // 3. Optional Hardware Ambient Thermistor anchor (scaled by 2 s correlation time)
         if (hwValid) {
-            val rHw = 0.16 // ~0.4 K 1-sigma typical MEMS ambient sensor
+            val rHw = 0.16 * (2.0 / dt).coerceAtLeast(1.0) // ~0.4 K 1-sigma typical MEMS ambient sensor
             val k = pAmb / (pAmb + rHw)
             fusedAmbC += k * (hwAmbientC!! - fusedAmbC)
-            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(0.01)
+            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(0.16) // >= 0.40 K 1-sigma MEMS floor
         }
 
         // Honest RSS 95% expanded uncertainty

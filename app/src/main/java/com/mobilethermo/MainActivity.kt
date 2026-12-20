@@ -8,6 +8,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -21,7 +22,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -29,6 +29,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             ThermoTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                val keepScreenOn = uiState.acousticEnabled || uiState.isCalibrating
+                LaunchedEffect(keepScreenOn) {
+                    if (keepScreenOn) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
                 ThermoDashboardScreen(
                     state = uiState,
                     onToggleUnit = viewModel::toggleUnit,
@@ -40,10 +48,14 @@ class MainActivity : ComponentActivity() {
                     onStartCalibration = viewModel::startCalibration,
                     onCancelCalibration = viewModel::cancelCalibration,
                     onClearCalibration = viewModel::clearCalibration,
+                    onSelectDeviceProfile = viewModel::selectDeviceProfile,
+                    onSyncCatalog = { viewModel.syncCatalogFromGitHub(silent = false) },
                     onExportCsv = {
                         lifecycleScope.launch {
                             viewModel.buildCsvShareIntent()?.let { shareIntent ->
-                                startActivity(Intent.createChooser(shareIntent, "Export CSV"))
+                                runCatching {
+                                    startActivity(Intent.createChooser(shareIntent, "Export CSV"))
+                                }
                             }
                         }
                     }
@@ -58,7 +70,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        viewModel.onBackground()
+        if (!isChangingConfigurations) {
+            viewModel.onBackground()
+        }
         super.onStop()
     }
 }

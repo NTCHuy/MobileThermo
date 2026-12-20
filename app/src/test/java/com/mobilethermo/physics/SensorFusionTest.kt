@@ -166,4 +166,25 @@ class SensorFusionTest {
         org.junit.Assert.assertTrue(f1.ambientEstimateC.isNaN())
         org.junit.Assert.assertTrue(f1.uncertainty95C.isFinite())
     }
+
+    @Test
+    fun sensorFusion_preventsCovarianceCollapseUnderRepeated2HzBatteryRcPolling() {
+        val fusion = SensorFusionFilter()
+        var out = fusion.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = Double.NaN, acousticSnrDb = Double.NaN, acousticGateOpen = false,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.0
+        )
+        repeat(120) {
+            out = fusion.update(
+                dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = Double.NaN, acousticSnrDb = Double.NaN, acousticGateOpen = false,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 1.0
+            )
+        }
+        // Uncalibrated battery-RC alone must not collapse U_95 below realistic ~1.35 C floor
+        assertTrue("Expected honest battery-RC U_95 >= 1.35 C, got ${out.uncertainty95C}", out.uncertainty95C >= 1.35)
+    }
 }

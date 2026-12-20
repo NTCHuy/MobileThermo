@@ -8,7 +8,7 @@
 <a href="LICENSE"><img src="https://img.shields.io/github/license/NTCHuy/MobileThermo?style=flat-square&color=10B981&label=License" alt="MIT License" /></a>
 <img src="https://img.shields.io/badge/Android-API%2024%E2%80%9335-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 24-35" />
 <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
-<img src="https://img.shields.io/badge/Network-0%20Permissions%20(Offline)-0B0F14?style=flat-square&logo=shield&logoColor=38BDF8" alt="100% Offline" />
+<img src="https://img.shields.io/badge/Offline--First-GitHub%20Catalog%20Sync-0B0F14?style=flat-square&logo=shield&logoColor=38BDF8" alt="Offline-First with Optional GitHub Catalog Sync" />
 </p>
 
 <p align="center">
@@ -20,20 +20,20 @@
 <a href="#citation">Citation</a>
 </p>
 
-**MobileThermo** is an open-source, offline-only Android physics instrument that detects surrounding ambient temperature changes ($\Delta T$) on commodity smartphones using **only built-in components** — loudspeaker, microphone, battery thermistor, power-management telemetry, and IMU. No external hardware, no cloud services, and zero fabricated telemetry.
+**MobileThermo** is an open-source, offline-first Android physics instrument that detects surrounding ambient temperature changes ($\Delta T$) on commodity smartphones using **only built-in components** — loudspeaker, microphone, battery thermistor, power-management telemetry, and IMU. No external hardware, no cloud services, and zero fabricated telemetry.
 
 ## Why MobileThermo
 
 | Pillar | Implementation | 
 | ----- | ----- | 
-| **100% Offline & Private** | Zero `INTERNET` permission (enforced via `tools:node="remove"` and verified in CI with `aapt2`), `android:allowBackup="false"`, and Android 12–15 `dataExtractionRules` disabling cloud & D2D transfer. Audio buffers remain strictly transient in RAM. | 
+| **Offline-First & Zero Telemetry** | Ships with a compact built-in list of popular phones (auto-matching your device via `Build.MODEL`, defaulting to **Redmi Note 13**) so it works out of the box offline. Uses `INTERNET` solely to fetch `hardware/phone_profiles.json` (4,937 Android phone geometry/material presets derived from GSMArena specs) from GitHub over HTTPS with 24 h TTL & ETag caching — zero analytics, zero cloud upload, and audio stays strictly transient in RAM. | 
 | **Zero Fake Data** | Displays `--` whenever a sensor is unavailable and reports explicit hardware states (`HP LOCK`, `NO MIC`, `MUTED`, `SETTLE`, `SWEEP`, `ERR`, `OFF`). No hardcoded fallbacks or synthetic telemetry. | 
-| **Universal Android Support** | Supports `minSdk 24` (Android 7.0) through `targetSdk 35` (Android 15) across `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64`, with automatic bonuses when hardware `TYPE_AMBIENT_TEMPERATURE`, `TYPE_RELATIVE_HUMIDITY`, or `TYPE_PRESSURE` sensors are present. | 
+| **Universal Android Support** | Supports `minSdk 24` (Android 7.0) through `targetSdk 35` (Android 15) (pure Kotlin/Compose), with automatic bonuses when hardware `TYPE_AMBIENT_TEMPERATURE`, `TYPE_RELATIVE_HUMIDITY`, or `TYPE_PRESSURE` sensors are present. | 
 | **Acoustic Safety Interlocks** | Emits low-amplitude ($\le -20\text{ dBFS}$) near-ultrasonic carriers (`14.0–20.5 kHz`), auto-mutes via `AudioDeviceCallback` when wired/USB/Bluetooth headphones or hearing aids connect, and hard-stops TX/RX in `onStop()`. | 
 
 ## System Architecture
 
-```
+```mermaid
 flowchart LR
     A["Acoustic CW Engine<br/>14.0–20.5 kHz I/Q Lock-In<br/>Cramer (1993) + CIPM-81/91"] --> F
     B["IMU Motion Gate<br/>25-Sample Linear Accel Var<br/>+ Gyro + 450 ms Calm Dwell"] --> F
@@ -45,34 +45,33 @@ flowchart LR
     style C fill:#131A22,stroke:#10B981,color:#F8FAFC
     style F fill:#0B0F14,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC
     style U fill:#131A22,stroke:#94A3B8,color:#F8FAFC
-
 ```
 
 ### Repository Structure
 
 | Path | Role | 
 | ----- | ----- | 
-| [app/src/main/java/com/mobilethermo/physics/](https://www.google.com/search?q=app%2Fsrc%2Fmain%2Fjava%2Fcom%2Fmobilethermo%2Fphysics%2F) | Pure-Kotlin Cramer (1993) moist-air acoustics, Hann-windowed lock-in DSP, Joseph-form Thermal-RC Kalman filter, and complementary sensor fusion | 
-| [app/src/main/java/com/mobilethermo/engine/](https://www.google.com/search?q=app%2Fsrc%2Fmain%2Fjava%2Fcom%2Fmobilethermo%2Fengine%2F) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` interferometer, battery/ADPF thermal engine, and IMU motion gate | 
-| [app/src/main/java/com/mobilethermo/ui/](https://www.google.com/search?q=app%2Fsrc%2Fmain%2Fjava%2Fcom%2Fmobilethermo%2Fui%2F) | Minimalist obsidian Jetpack Compose telemetry dashboard and dual-trace `Canvas` oscilloscope | 
-| [app/src/test/java/com/mobilethermo/physics/](https://www.google.com/search?q=app%2Fsrc%2Ftest%2Fjava%2Fcom%2Fmobilethermo%2Fphysics%2F) | Deterministic pure-JVM JUnit4 verification suite (16 tests including $10.08\times 10^6$-sample phase precision & RK4 thermal plant) | 
-| [paper/](https://www.google.com/search?q=paper%2F) | Typeset 3-page scientific paper ([MobileThermo_Paper.pdf](https://www.google.com/search?q=paper%2FMobileThermo_Paper.pdf) & [MobileThermo_Paper.tex](https://www.google.com/search?q=paper%2FMobileThermo_Paper.tex)) | 
-| [docs/](https://www.google.com/search?q=docs%2F) | [Architecture](https://www.google.com/search?q=docs%2FARCHITECTURE.md), [Branding](https://www.google.com/search?q=docs%2FBRANDING.md), and visual assets | 
-| [AUDIT_REPORT.md](https://www.google.com/search?q=AUDIT_REPORT.md) | Two-generation independent engineering & physics audit log | 
+| [app/src/main/java/com/mobilethermo/physics/](app/src/main/java/com/mobilethermo/physics/) | Pure-Kotlin Cramer (1993) moist-air acoustics, Hann-windowed lock-in DSP, Joseph-form Thermal-RC Kalman filter, tapered drift calibrator, and hardware catalog | 
+| [app/src/main/java/com/mobilethermo/engine/](app/src/main/java/com/mobilethermo/engine/) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` interferometer (`LEFT_ONLY` stereo routing), battery/ADPF thermal engine, IMU motion gate, and ETag-cached GitHub catalog sync | 
+| [app/src/main/java/com/mobilethermo/ui/](app/src/main/java/com/mobilethermo/ui/) | Minimalist obsidian Jetpack Compose telemetry dashboard and dual-trace `Canvas` oscilloscope | 
+| [app/src/test/java/com/mobilethermo/](app/src/test/java/com/mobilethermo/) | Deterministic JVM JUnit4 & Robolectric verification suite (physics, RK4 thermal plant, drift calibrator, catalog matching, and zero-sensor UI checks) | 
+| [paper/](paper/) | Typeset 3-page scientific paper ([MobileThermo_Paper.pdf](paper/MobileThermo_Paper.pdf) & [MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)) | 
+| [docs/](docs/) | [Architecture](docs/ARCHITECTURE.md), [Branding](docs/BRANDING.md), and visual assets | 
+| [AUDIT_REPORT.md](AUDIT_REPORT.md) | Historical v1.0.0 multi-generation engineering & physics audit log | 
 
 ## Quick Start & Build
 
 ### Download Prebuilt APK
 
-Grab the latest verified debug or R8-minified release APK from [GitHub Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FNTCHuy%2FMobileThermo%2Freleases).
+Grab the latest verified debug or R8-minified release APK from [GitHub Releases](https://github.com/NTCHuy/MobileThermo/releases).
 
 ### Build & Test from Source
 
-```
+```bash
 git clone https://github.com/NTCHuy/MobileThermo.git
 cd MobileThermo
 
-# Run all 16 deterministic JVM physics & RK4 thermal unit tests
+# Run all JVM physics, RK4 thermal, catalog & Robolectric unit tests
 ./gradlew testDebugUnitTest
 
 # Run strict Android Lint (abortOnError = true)
@@ -80,12 +79,11 @@ cd MobileThermo
 
 # Build installable debug APK & R8-minified release APK
 ./gradlew assembleDebug assembleRelease
-
 ```
 
 ## Scientific Paper (Embedded)
 
-> **PDF & LaTeX Source:** [Download MobileThermo_Paper.pdf (3 pages)](https://www.google.com/search?q=paper%2FMobileThermo_Paper.pdf)  |  [View MobileThermo_Paper.tex](https://www.google.com/search?q=paper%2FMobileThermo_Paper.tex)
+> **PDF & LaTeX Source:** [Download MobileThermo_Paper.pdf (3 pages)](paper/MobileThermo_Paper.pdf) &nbsp;|&nbsp; [View MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)
 
 <table>
 <tr>
@@ -121,13 +119,13 @@ cd MobileThermo
 
 #### Abstract
 
-Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-only Android application (API 24–35, zero `INTERNET` permission) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) continuous-wave (CW) near-ultrasonic acoustic phase interferometry (14.0–20.5 kHz) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis and acoustic relock re-anchoring protects the phase channel from hand-motion Doppler artifacts. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM synthetic waveform and continuous-time RK4 verification suite, and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
+Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-first Android application (API 24–35; on-device sensing with optional read-only HTTPS device-catalog sync and zero telemetry upload) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) continuous-wave (CW) near-ultrasonic acoustic phase interferometry (14.0–20.5 kHz) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis and acoustic relock re-anchoring protects the phase channel from hand-motion Doppler artifacts. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM synthetic waveform and continuous-time RK4 verification suite, and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
 
 #### 1. Introduction
 
 Ambient air temperature is among the most fundamental physical variables for human comfort, building HVAC feedback, microclimate mapping, and thermal safety, yet fewer than 1% of modern smartphones include an exposed ambient thermistor. Internal battery and SoC thermistors sit inside thermally insulated chassis where CPU, display, radio, and battery-charging dissipation elevate sensor readings by $2\text{–}15^\circ\text{C}$ above ambient air [\[2\]](#ref-2), [\[5\]](#ref-5), [\[7\]](#ref-7). Conversely, acoustic sensing exploits the strong dependence of the speed of sound in air on absolute temperature [\[1\]](#ref-1), enabling near-instantaneous response to air-temperature transients using only the built-in speaker and microphone [\[8\]](#ref-8), [\[9\]](#ref-9).
 
-MobileThermo unifies these two modalities in a transparent, reproducible, zero-network Android instrument built in Kotlin and Jetpack Compose. Its core contributions are:
+MobileThermo unifies these two modalities in a transparent, reproducible, offline-first Android instrument built in Kotlin and Jetpack Compose. Its core contributions are:
 
 1. **Exact Moist-Air Acoustic Phase Interferometry:** A coherent Hann-windowed I/Q lock-in demodulator with wrapped double-precision phase accumulators (immune to long-run precision loss over $10^7+$ samples) coupled to Cramer's 16-term equation [\[1\]](#ref-1).
 
@@ -184,7 +182,7 @@ Self-heating power $P_{\mathrm{self}}$ combines continuous display/SoC baseline 
 
 #### 3. System Architecture & Motion Gating
 
-* **Audio Pipeline:** Probes `UNPROCESSED` audio input support (falling back to `VOICE_RECOGNITION`), supports 48/44.1 kHz sample-rate fallback, performs a 12-bin (2.4 s) carrier sweep to avoid multipath nulls, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` for Android 14/15 background-microphone compliance.
+* **Audio Pipeline:** Probes `UNPROCESSED` audio input support (falling back to `VOICE_RECOGNITION`), supports 48/44.1 kHz sample-rate fallback, routes `LEFT_ONLY` stereo output on dual-speaker devices, performs an 11-bin (3.3 s, 200 ms settle + 100 ms probe per bin) carrier sweep to avoid multipath nulls, manages `AudioFocus`, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` (when not rotating) for Android 14/15 background-microphone compliance.
 
 * **Motion Gating & Relock Continuity:** Computes rolling 25-sample linear acceleration variance ($\sigma_a^2$) and gyroscope norm ($\Vert{}\boldsymbol{\omega}\Vert{}$). Moving ($\sigma_a^2 > 0.08$ or $\Vert{}\boldsymbol{\omega}\Vert{} > 0.28\text{ rad/s}$) closes the acoustic gate immediately; reopening requires 450 ms of continuous calm ($\sigma_a^2 < 0.025$ and $\Vert{}\boldsymbol{\omega}\Vert{} < 0.12$). On relock, the fusion filter re-anchors with zero step discontinuity and smoothly blends measurement variance.
 
@@ -213,54 +211,53 @@ Because physical thermal-chamber validation is outside the scope of this softwar
 
 #### 5. Limitations & Conclusion
 
-Acoustic thermometry is fundamentally subject to three physical confounders: (1) *airflow*, where a $0.586\text{ m/s}$ parallel breeze mimics a $1\text{ K}$ temperature shift; (2) *humidity*, where a $47\%$ RH jump at $20^\circ\text{C}$ shifts $c$ by $\sim 0.59\text{ m/s}$ ($\approx 1\text{ K}$ apparent error unless compensated); and (3) *dynamic multipath* from nearby moving objects [\[8\]](#ref-8), [\[9\]](#ref-9). Thermal-RC absolute accuracy degrades during fast charging or pocket/hand contact. MobileThermo mitigates these through IMU gating, relock continuity, and honest real-time uncertainty disclosure, delivering a verifiable, privacy-preserving smartphone thermometry instrument.
+Acoustic thermometry is fundamentally subject to three physical confounders: (1) *airflow*, where a $0.586\text{ m/s}$ parallel breeze mimics a $1\text{ K}$ temperature shift; (2) *humidity*, where a $47\%$ RH jump at $20^\circ\text{C}$ shifts $c$ by $\sim 0.59\text{ m/s}$ ($\approx 1\text{ K}$ apparent error unless compensated); and (3) *dynamic multipath* from nearby moving objects [\[8\]](#ref-8), [\[9\]](#ref-9). Thermal-RC absolute accuracy degrades during fast charging or pocket/hand contact. MobileThermo mitigates these through IMU gating, relock continuity, and honest real-time uncertainty disclosure, delivering an open, privacy-preserving experimental platform for smartphone relative-$\Delta T$ sensing (requiring per-device reference-thermometer validation for absolute calibration).
 
 #### References
 
-1. <a id="ref-1"></a>O. Cramer, *"The variation of the specific heat ratio and the speed of sound in air with temperature, pressure, humidity, and* $\text{CO}_2$ *concentration,"* J. Acoust. Soc. Am., vol. 93, no. 5, pp. 2510–2516, 1993. [doi:10.1121/1.405827](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1121%2F1.405827)
+1. <a id="ref-1"></a>O. Cramer, *"The variation of the specific heat ratio and the speed of sound in air with temperature, pressure, humidity, and* $\text{CO}_2$ *concentration,"* J. Acoust. Soc. Am., vol. 93, no. 5, pp. 2510–2516, 1993. [doi:10.1121/1.405827](https://doi.org/10.1121/1.405827)
 
-2. <a id="ref-2"></a>A. Overeem, J. C. R. Robinson, H. Leijnse, G. J. Steeneveld, B. K. P. Horn, and R. Uijlenhoet, *"Crowdsourcing urban air temperatures from smartphone battery temperatures,"* Geophys. Res. Lett., vol. 40, no. 15, pp. 4081–4085, 2013. [doi:10.1002/grl.50786](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1002%2Fgrl.50786)
+2. <a id="ref-2"></a>A. Overeem, J. C. R. Robinson, H. Leijnse, G. J. Steeneveld, B. K. P. Horn, and R. Uijlenhoet, *"Crowdsourcing urban air temperatures from smartphone battery temperatures,"* Geophys. Res. Lett., vol. 40, no. 15, pp. 4081–4085, 2013. [doi:10.1002/grl.50786](https://doi.org/10.1002/grl.50786)
 
-3. <a id="ref-3"></a>W. Wang, A. X. Liu, and K. Sun, *"Device-free gesture tracking using acoustic signals,"* in Proc. ACM MobiCom, 2016, pp. 82–94. [doi:10.1145/2973750.2973764](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1145%2F2973750.2973764)
+3. <a id="ref-3"></a>W. Wang, A. X. Liu, and K. Sun, *"Device-free gesture tracking using acoustic signals,"* in Proc. ACM MobiCom, 2016, pp. 82–94. [doi:10.1145/2973750.2973764](https://doi.org/10.1145/2973750.2973764)
 
-4. <a id="ref-4"></a>S. Yun, Y.-C. Chen, H. Zheng, L. Qiu, and W. Mao, *"Strata: Fine-grained acoustic-based device-free tracking,"* in Proc. ACM MobiSys, 2017, pp. 15–28. [doi:10.1145/3117811.3117824](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1145%2F3117811.3117824)
+4. <a id="ref-4"></a>S. Yun, Y.-C. Chen, H. Zheng, L. Qiu, and W. Mao, *"Strata: Fine-grained acoustic-based device-free tracking,"* in Proc. ACM MobiSys, 2017, pp. 15–28. [doi:10.1145/3117811.3117824](https://doi.org/10.1145/3117811.3117824)
 
 5. <a id="ref-5"></a>J. Breda, A. S. Iyer, P. Shenoy, and D. Irwin, *"Hot or not: Leveraging mobile devices for ubiquitous temperature sensing,"* in Proc. ACM BuildSys, 2019, pp. 41–50.
 
-6. <a id="ref-6"></a>N. H. Chau, *"Estimation of air temperature using smartphones in different contexts,"* J. Inf. Telecommun., vol. 3, no. 4, pp. 494–507, 2019. [doi:10.1080/24751839.2019.1634869](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1080%2F24751839.2019.1634869)
+6. <a id="ref-6"></a>N. H. Chau, *"Estimation of air temperature using smartphones in different contexts,"* J. Inf. Telecommun., vol. 3, no. 4, pp. 494–507, 2019. [doi:10.1080/24751839.2019.1634869](https://doi.org/10.1080/24751839.2019.1634869)
 
-7. <a id="ref-7"></a>L. He, Y. Lee, and K. G. Shin, *"Mobile device batteries as thermometers,"* Proc. ACM IMWUT, vol. 4, no. 1, Art. 12, 2020. [doi:10.1145/3381015](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1145%2F3381015)
+7. <a id="ref-7"></a>L. He, Y. Lee, and K. G. Shin, *"Mobile device batteries as thermometers,"* Proc. ACM IMWUT, vol. 4, no. 1, Art. 12, 2020. [doi:10.1145/3381015](https://doi.org/10.1145/3381015)
 
-8. <a id="ref-8"></a>C. Cai, Z. Chen, H. Pu, L. Ye, M. Hu, and J. Luo, *"AcuTe: Acoustic thermometer empowered by a single smartphone,"* in Proc. ACM SenSys, 2020, pp. 28–41. [doi:10.1145/3384419.3430714](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1145%2F3384419.3430714)
+8. <a id="ref-8"></a>C. Cai, Z. Chen, H. Pu, L. Ye, M. Hu, and J. Luo, *"AcuTe: Acoustic thermometer empowered by a single smartphone,"* in Proc. ACM SenSys, 2020, pp. 28–41. [doi:10.1145/3384419.3430714](https://doi.org/10.1145/3384419.3430714)
 
-9. <a id="ref-9"></a>C. Cai, H. Pu, M. Hu, R. Zheng, and J. Luo, *"Acoustic thermometer empowered by a single smartphone,"* IEEE Trans. Mobile Comput., vol. 22, no. 2, pp. 661–673, 2023. [doi:10.1109/TMC.2021.3096792](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1109%2FTMC.2021.3096792)
+9. <a id="ref-9"></a>C. Cai, H. Pu, M. Hu, R. Zheng, and J. Luo, *"Acoustic thermometer empowered by a single smartphone,"* IEEE Trans. Mobile Comput., vol. 22, no. 2, pp. 661–673, 2023. [doi:10.1109/TMC.2021.3096792](https://doi.org/10.1109/TMC.2021.3096792)
 
 </details>
 
 ## Verification & Audit
 
-* **JVM Physics & RK4 Suite:** `16/16` unit tests passing (`AcousticPhysicsTest`, `ThermalRcModelTest`, `SensorFusionTest`).
+* **JVM Physics, Catalog & Robolectric Suite:** Deterministic unit tests covering `AcousticPhysicsTest`, `ThermalRcModelTest`, `SensorFusionTest`, `DriftCalibratorTest`, `DeviceHardwareCatalogTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
 
 * **Strict Android Lint:** `0` errors on both `lintDebug` and `lintVitalRelease` (`abortOnError = true`).
 
-* **Zero-Network Enforcement:** Verified by `aapt2 dump badging` in [.github/workflows/android-ci.yml](https://www.google.com/search?q=.github%2Fworkflows%2Fandroid-ci.yml) on every push and pull request.
+* **Minimal-Permission Allowlist:** Verified by `aapt2 dump badging` in [.github/workflows/android-ci.yml](.github/workflows/android-ci.yml) on every push and pull request (`RECORD_AUDIO` and read-only catalog `INTERNET` only — zero location, camera, contacts, or storage permissions).
 
-* **Independent Audit Log:** See [AUDIT_REPORT.md](https://www.google.com/search?q=AUDIT_REPORT.md), [`SECURITY.md`](SECURITY.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+* **Audit & Policy Docs:** See [AUDIT_REPORT.md](AUDIT_REPORT.md), [SECURITY.md](SECURITY.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Citation
 
-```
+```bibtex
 @software{mobilethermo2026,
   title   = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
   author  = {MobileThermo Open-Source Contributors},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.0.1},
   url     = {https://github.com/NTCHuy/MobileThermo},
   license = {MIT}
 }
-
 ```
 
 ## License
 
-Released under the **MIT License** — see [LICENSE](https://www.google.com/search?q=LICENSE).
+Released under the **MIT License** — see [LICENSE](LICENSE).

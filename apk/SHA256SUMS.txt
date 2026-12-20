@@ -1,2 +1,2 @@
-d0589a1a45ef9350ff35a9d3b18161371c4c8532a9c40e6aebd46f435c57cea8  MobileThermo-debug.apk
-75d3f1163818f15919395b0515d5dd90d7261ea53401aba7093e0c8ffb367d2b  MobileThermo-release-unsigned.apk
+7c2ba312a1be116b30a2516e511bc559e9f783b1b37b05092045199a5163d863  MobileThermo-v1.0.1-debug.apk
+bc83e9bd9ec6c48b71bbeebf5205e52d3a17b90c2b21281ad2b7844bb11c9b7e  MobileThermo-v1.0.1-release-unsigned.apk

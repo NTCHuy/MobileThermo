@@ -7,12 +7,15 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
 import androidx.core.content.ContextCompat
 import com.mobilethermo.physics.CramerAcoustics
@@ -51,7 +54,8 @@ class AcousticInterferometerEngine(private val context: Context) {
         val deltaPhaseRad: Double = 0.0,
         val deltaTC: Double = 0.0,
         val isLocked: Boolean = false,
-        val pathLengthM: Double = DEFAULT_PATH_LENGTH_M
+        val pathLengthM: Double = DEFAULT_PATH_LENGTH_M,
+        val zeroGen: Int = 0
     )
 
     companion object {
@@ -98,14 +102,27 @@ class AcousticInterferometerEngine(private val context: Context) {
     @Volatile private var rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION
     @Volatile private var pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
     @Volatile private var pathLengthM: Double = DEFAULT_PATH_LENGTH_M
+    @Volatile private var stereoLeftOnly: Boolean = true
 
-    private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 18_000.0)
+    @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 18_000.0)
+    private val lifecycleLock = Any()
+    private var callbackThread: HandlerThread? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
 
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var audioRecord: AudioRecord? = null
     private var txThread: Thread? = null
     private var rxThread: Thread? = null
     private var deviceCallbackRegistered = false
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (running.get()) {
+                stopInternal(Status.IDLE)
+            }
+        }
+    }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -125,9 +142,18 @@ class AcousticInterferometerEngine(private val context: Context) {
         if (pressurePa.isFinite()) this.pressurePa = pressurePa.coerceIn(70_000.0, 108_000.0)
     }
 
-    fun zeroBaseline() {
-        demodulator.zeroBaseline()
+    fun updatePathLength(newPathLengthM: Double) {
+        if (newPathLengthM.isFinite()) {
+            pathLengthM = newPathLengthM.coerceIn(0.015, 0.25)
+        }
     }
+
+    fun updateSpeakerGeometry(newPathLengthM: Double, hasDualSpeakers: Boolean) {
+        updatePathLength(newPathLengthM)
+        stereoLeftOnly = hasDualSpeakers
+    }
+
+    fun zeroBaseline(): Int = demodulator.zeroBaseline()
 
     fun requestCarrierSweep() {
         if (running.get()) {
@@ -146,7 +172,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun start(sweepFirst: Boolean = true): Boolean {
+    fun start(sweepFirst: Boolean = true): Boolean = synchronized(lifecycleLock) {
         if (running.get()) return true
         if (!hasRecordPermission()) {
             _reading.value = AcousticReading(status = Status.PERMISSION_DENIED)
@@ -157,6 +183,10 @@ class AcousticInterferometerEngine(private val context: Context) {
             return false
         }
         if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+            _reading.value = AcousticReading(status = Status.MUTED)
+            return false
+        }
+        if (!requestAudioFocus()) {
             _reading.value = AcousticReading(status = Status.MUTED)
             return false
         }
@@ -173,15 +203,19 @@ class AcousticInterferometerEngine(private val context: Context) {
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
+            // Use STEREO output so dual-speaker phones can route LEFT_ONLY (avoiding bottom-speaker
+            // 3 cm domination and dual-speaker destructive interference).
             val minPlayBuf = AudioTrack.getMinBufferSize(
                 rate,
-                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minRecBuf <= 0 || minPlayBuf <= 0) continue
 
             val recBufBytes = maxOf(minRecBuf * 2, blockSamples * 4)
-            val playBufBytes = maxOf(minPlayBuf * 2, blockSamples * 4)
+            // Keep TX buffer compact (~40-80 ms) so frequency sweep transitions settle within 200 ms
+            val txTargetBytes = ((rate * 40) / 1000) * 4 // 40 ms * 2ch * 2 bytes
+            val playBufBytes = maxOf(minPlayBuf, txTargetBytes)
 
             val rec = try {
                 AudioRecord.Builder()
@@ -216,7 +250,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(rate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
                     .setBufferSizeInBytes(playBufBytes)
@@ -239,6 +273,7 @@ class AcousticInterferometerEngine(private val context: Context) {
         }
 
         if (chosenRate <= 0 || chosenRec == null || chosenTrack == null) {
+            abandonAudioFocus()
             _reading.value = AcousticReading(status = Status.ERROR)
             return false
         }
@@ -250,7 +285,9 @@ class AcousticInterferometerEngine(private val context: Context) {
         audioRecord = chosenRec
         audioTrack = chosenTrack
         if (!deviceCallbackRegistered) {
-            audioManager.registerAudioDeviceCallback(deviceCallback, null)
+            val cbThread = HandlerThread("MT-AudioDeviceCb").apply { start() }
+            callbackThread = cbThread
+            audioManager.registerAudioDeviceCallback(deviceCallback, Handler(cbThread.looper))
             deviceCallbackRegistered = true
         }
 
@@ -268,7 +305,7 @@ class AcousticInterferometerEngine(private val context: Context) {
         rxThread = rx
         tx.start()
         rx.start()
-        return true
+        true
     }
 
     fun stop() {
@@ -280,48 +317,63 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     private fun stopInternal(finalStatus: Status) {
-        running.set(false)
-        if (deviceCallbackRegistered) {
-            runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
-            deviceCallbackRegistered = false
+        synchronized(lifecycleLock) {
+            val wasRunning = running.getAndSet(false)
+            if (deviceCallbackRegistered) {
+                runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
+                deviceCallbackRegistered = false
+            }
+            val cbThread = callbackThread
+            callbackThread = null
+            cbThread?.quitSafely()
+            abandonAudioFocus()
+
+            if (!wasRunning && audioTrack == null && audioRecord == null) {
+                _reading.value = AcousticReading(
+                    status = finalStatus,
+                    carrierFreqHz = activeFreqHz,
+                    pathLengthM = pathLengthM
+                )
+                return
+            }
+
+            // Unblock native AudioTrack/AudioRecord blocking calls BEFORE joining threads
+            val tr = audioTrack
+            val rec = audioRecord
+            audioTrack = null
+            audioRecord = null
+            runCatching {
+                tr?.pause()
+                tr?.flush()
+                tr?.stop()
+            }
+            runCatching {
+                rec?.stop()
+            }
+
+            val currentThread = Thread.currentThread()
+            val tx = txThread
+            val rx = rxThread
+            txThread = null
+            rxThread = null
+            if (tx != null && tx != currentThread) runCatching { tx.join(500) }
+            if (rx != null && rx != currentThread) runCatching { rx.join(500) }
+
+            runCatching { tr?.release() }
+            runCatching { rec?.release() }
+
+            _reading.value = AcousticReading(
+                status = finalStatus,
+                carrierFreqHz = activeFreqHz,
+                pathLengthM = pathLengthM
+            )
         }
-
-        // Unblock native AudioTrack/AudioRecord blocking calls BEFORE joining threads
-        val tr = audioTrack
-        val rec = audioRecord
-        audioTrack = null
-        audioRecord = null
-        runCatching {
-            tr?.pause()
-            tr?.flush()
-            tr?.stop()
-        }
-        runCatching {
-            rec?.stop()
-        }
-
-        val currentThread = Thread.currentThread()
-        val tx = txThread
-        val rx = rxThread
-        txThread = null
-        rxThread = null
-        if (tx != null && tx != currentThread) runCatching { tx.join(500) }
-        if (rx != null && rx != currentThread) runCatching { rx.join(500) }
-
-        runCatching { tr?.release() }
-        runCatching { rec?.release() }
-
-        _reading.value = AcousticReading(
-            status = finalStatus,
-            carrierFreqHz = activeFreqHz,
-            pathLengthM = pathLengthM
-        )
     }
 
     private fun runTxLoop(track: AudioTrack, sampleRateHz: Int) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val chunkSamples = 960 // ~20 ms at 48 kHz
-        val buf = ShortArray(chunkSamples)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        val chunkFrames = 480 // ~10 ms at 48 kHz for rapid frequency-sweep transitions
+        val buf = ShortArray(chunkFrames * 2) // stereo interleaved (L, R)
         var txPhaseRad = 0.0
         var rampGain = 0.0
         val rampStep = 1.0 / (sampleRateHz * 0.05) // 50 ms soft fade-in
@@ -330,30 +382,38 @@ class AcousticInterferometerEngine(private val context: Context) {
             track.play()
             while (running.get()) {
                 val freq = activeFreqHz
+                val leftOnly = stereoLeftOnly
                 val dPhase = TWO_PI * freq / sampleRateHz
-                for (i in 0 until chunkSamples) {
+                for (i in 0 until chunkFrames) {
                     if (rampGain < 1.0) rampGain = (rampGain + rampStep).coerceAtMost(1.0)
                     val s = sin(txPhaseRad) * TX_AMPLITUDE * rampGain
-                    buf[i] = (s * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                    val pcm = (s * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                    val base = i * 2
+                    buf[base] = pcm
+                    buf[base + 1] = if (leftOnly) 0 else pcm
                     txPhaseRad += dPhase
                     if (txPhaseRad >= TWO_PI) {
                         txPhaseRad -= TWO_PI * kotlin.math.floor(txPhaseRad / TWO_PI)
                     }
                 }
-                val written = track.write(buf, 0, chunkSamples, AudioTrack.WRITE_BLOCKING)
-                if (written < 0) break
+                val written = track.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) {
+                    if (running.get()) stopInternal(Status.ERROR)
+                    break
+                }
             }
         } catch (_: Throwable) {
             if (running.get()) {
-                _reading.value = _reading.value.copy(status = Status.ERROR, isLocked = false)
+                stopInternal(Status.ERROR)
             }
         }
     }
 
     private fun runRxLoop(rec: AudioRecord, sampleRateHz: Int, blockSamples: Int) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buf = ShortArray(blockSamples)
         var settleBlocks = 0
+        var lastUnderrunCount = runCatching { audioTrack?.underrunCount ?: 0 }.getOrDefault(0)
 
         try {
             rec.startRecording()
@@ -377,6 +437,12 @@ class AcousticInterferometerEngine(private val context: Context) {
                 val readCount = readFullBlock(rec, buf)
                 if (readCount <= 0) continue
 
+                val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)
+                if (curUnderruns != lastUnderrunCount) {
+                    lastUnderrunCount = curUnderruns
+                    demodulator.markExternalGlitch()
+                }
+
                 val res = demodulator.processPcm16(buf, readCount)
                 if (settleBlocks > 0) {
                     settleBlocks--
@@ -388,7 +454,8 @@ class AcousticInterferometerEngine(private val context: Context) {
                         deltaPhaseRad = 0.0,
                         deltaTC = 0.0,
                         isLocked = false,
-                        pathLengthM = pathLengthM
+                        pathLengthM = pathLengthM,
+                        zeroGen = res.zeroGen
                     )
                     continue
                 }
@@ -409,12 +476,13 @@ class AcousticInterferometerEngine(private val context: Context) {
                     deltaPhaseRad = res.deltaPhaseFromZeroRad,
                     deltaTC = deltaT,
                     isLocked = res.isLocked,
-                    pathLengthM = pathLengthM
+                    pathLengthM = pathLengthM,
+                    zeroGen = res.zeroGen
                 )
             }
         } catch (_: Throwable) {
             if (running.get()) {
-                _reading.value = _reading.value.copy(status = Status.ERROR, isLocked = false)
+                stopInternal(Status.ERROR)
             }
         }
     }
@@ -434,7 +502,8 @@ class AcousticInterferometerEngine(private val context: Context) {
                 isLocked = false,
                 pathLengthM = pathLengthM
             )
-            // Discard 1 block for acoustic settling at new frequency, measure 1 block
+            // Discard 2 full blocks (200 ms) so TX AudioTrack + HAL + air + RX buffers flush the previous carrier
+            readFullBlock(rec, buf)
             readFullBlock(rec, buf)
             val n = readFullBlock(rec, buf)
             if (n > 0) {
@@ -472,5 +541,44 @@ class AcousticInterferometerEngine(private val context: Context) {
     private fun isExternalOutputConnected(): Boolean {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         return outputs.any { it.type in EXTERNAL_OUTPUT_TYPES }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestAudioFocus(): Boolean {
+        val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            audioManager.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            )
+        }
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return hasAudioFocus
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonAudioFocus() {
+        if (!hasAudioFocus) return
+        hasAudioFocus = false
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                audioManager.abandonAudioFocus(audioFocusListener)
+            }
+        }
     }
 }

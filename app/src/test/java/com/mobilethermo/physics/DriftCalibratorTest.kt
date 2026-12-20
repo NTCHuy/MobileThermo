@@ -73,4 +73,41 @@ class DriftCalibratorTest {
         assertNotNull(result)
         assertEquals(0.02, result!!.driftRateCPerSec, 1e-9)
     }
+
+    @Test
+    fun calibrator_rejectsInsufficientStationarySamplesWithoutSavingCompletedResult() {
+        val calibrator = DriftCalibrator(minSamplesForSlope = 10)
+        calibrator.start(CalibrationDepth.MIN_1, 0L, acousticMode = true)
+        var result: CalibrationResult? = null
+        // Phone moving throughout the soak -> only 3 stationary samples collected
+        for (i in 0..120) {
+            result = calibrator.recordTick(
+                nowElapsedMs = i * 500L,
+                sampleValueC = 0.1 * i,
+                isStationary = (i < 3)
+            )
+        }
+        assertNull("Insufficient stationary samples must not return a calibration result", result)
+        assertNull("completedResult must remain null on failed soak", calibrator.completedResult)
+        assertFalse(calibrator.isRunning)
+    }
+
+    @Test
+    fun calibrationResult_tapersLongTermDriftExtrapolationSmoothly() {
+        val res = CalibrationResult(
+            depth = CalibrationDepth.MIN_5,
+            driftRateCPerSec = -0.002,
+            residualSigmaC = 0.01,
+            sampleCount = 600,
+            acousticMode = true
+        )
+        val earlyStep = res.taperedDriftStepC(dtSec = 1.0, elapsedSinceCalSec = 0.0)
+        val lateStep = res.taperedDriftStepC(dtSec = 1.0, elapsedSinceCalSec = 900.0)
+        assertEquals(-0.002, earlyStep, 1e-9)
+        assertTrue("Drift step must decay exponentially over time", kotlin.math.abs(lateStep) < kotlin.math.abs(earlyStep) * 0.1)
+
+        // Cumulative offset stays bounded by driftRate * tau even after hours
+        val asymptotic = res.taperedCumulativeOffsetC(elapsedSinceCalSec = 36_000.0)
+        assertEquals(-0.002 * 300.0, asymptotic, 1e-4)
+    }
 }
