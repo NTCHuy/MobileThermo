@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080C11"/>
+      <stop offset="55%" stop-color="#0B0F14"/>
+      <stop offset="100%" stop-color="#111923"/>
+    </linearGradient>
+    <linearGradient id="waveCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.05"/>
+      <stop offset="30%" stop-color="#38BDF8" stop-opacity="0.9"/>
+      <stop offset="70%" stop-color="#10B981" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="waveAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.05"/>
+      <stop offset="35%" stop-color="#F59E0B" stop-opacity="0.75"/>
+      <stop offset="75%" stop-color="#F43F5E" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="accentPill" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1E293B" stroke-width="0.7" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <!-- Obsidian Instrument Canvas -->
+  <rect width="1200" height="320" rx="16" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="16" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="15" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Subtle Reticle Centerline -->
+  <line x1="40" y1="226" x2="1160" y2="226" stroke="#334155" stroke-width="1" stroke-dasharray="4 6" opacity="0.6"/>
+
+  <!-- Ultrasonic CW Reference & Phase-Shifted Interferometer Traces -->
+  <path d="M 40 226
+           Q 75 186, 110 226 T 180 226 T 250 226 T 320 226 T 390 226
+           T 460 226 T 530 226 T 600 226 T 670 226 T 740 226 T 810 226
+           T 880 226 T 950 226 T 1020 226 T 1090 226 T 1160 226"
+        fill="none" stroke="url(#waveCyan)" stroke-width="2.6" stroke-linecap="round"/>
+
+  <path d="M 54 226
+           Q 89 194, 124 226 T 194 226 T 264 226 T 334 226 T 404 226
+           T 474 226 T 544 226 T 614 226 T 684 226 T 754 226 T 824 226
+           T 894 226 T 964 226 T 1034 226 T 1104 226 T 1160 226"
+        fill="none" stroke="url(#waveAmber)" stroke-width="2.0" stroke-linecap="round" stroke-dasharray="6 4"/>
+
+  <!-- Left Telemetry Mark Icon -->
+  <g transform="translate(68, 66)">
+    <rect x="0" y="0" width="84" height="84" rx="20" fill="#131A22" stroke="#1E293B" stroke-width="1.5"/>
+    <!-- Stylized Acoustic-Thermal Reticle -->
+    <circle cx="42" cy="42" r="24" fill="none" stroke="#38BDF8" stroke-width="2" opacity="0.35"/>
+    <circle cx="42" cy="42" r="14" fill="none" stroke="#38BDF8" stroke-width="2.2" opacity="0.75"/>
+    <path d="M 42 18 L 42 50" stroke="#F59E0B" stroke-width="3.2" stroke-linecap="round"/>
+    <circle cx="42" cy="54" r="6" fill="#F59E0B"/>
+    <path d="M 18 42 Q 24 34, 30 42 T 42 42" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M 42 42 Q 48 50, 54 42 T 66 42" fill="none" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="176" y="106" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" fill="#F8FAFC" letter-spacing="-0.5">
+    MobileThermo
+  </text>
+  <rect x="498" y="75" width="78" height="28" rx="14" fill="#131A22" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="537" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#38BDF8">
+    v1.0.0
+  </text>
+
+  <text x="176" y="138" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#94A3B8">
+    Hardware-Free Ambient Temperature Change (&#916;T) Sensing on Commodity Smartphones
+  </text>
+
+  <!-- Right Live Spec Readout Pills -->
+  <g transform="translate(888, 66)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <rect x="0" y="0" width="244" height="84" rx="12" fill="#131A22" stroke="#1E293B" stroke-width="1.2"/>
+    <text x="16" y="25" font-size="11" fill="#64748B" letter-spacing="1">INTERFEROMETER</text>
+    <text x="16" y="47" font-size="15" font-weight="600" fill="#38BDF8">14.0&#8211;20.5 kHz CW</text>
+    <text x="16" y="69" font-size="12" fill="#10B981">1&#963; RSS = 0.44 K &#183; 0 NET</text>
+  </g>
+
+  <!-- Bottom Instrument Footer Strip -->
+  <g transform="translate(68, 286)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#64748B">
+    <text x="0" y="0">CRAMER (1993) ACOUSTICS</text>
+    <text x="206" y="0" fill="#334155">&#8226;</text>
+    <text x="224" y="0">JOSEPH-FORM THERMAL-RC KF</text>
+    <text x="444" y="0" fill="#334155">&#8226;</text>
+    <text x="462" y="0">IMU 450 ms MOTION GATE</text>
+    <text x="664" y="0" fill="#334155">&#8226;</text>
+    <text x="682" y="0">ANDROID API 24&#8211;35</text>
+    <text x="844" y="0" fill="#334155">&#8226;</text>
+    <text x="862" y="0" fill="#38BDF8">NTCHuy/MobileThermo</text>
+  </g>
+</svg>
