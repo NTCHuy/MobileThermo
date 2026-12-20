@@ -10,6 +10,7 @@ url: "https://github.com/NTCHuy/MobileThermo"
 authors:
   - family-names: "Nguyễn"
     given-names: "Trần Công Huy"
+    orcid: "https://orcid.org/0009-0007-5115-9272"
 abstract: >-
   MobileThermo is an open-source, offline-first Android physics instrument
   (API 24-35) that detects surrounding ambient temperature changes (delta-T)

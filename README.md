@@ -113,7 +113,7 @@ cd MobileThermo
 
 ### MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion
 
-*Nguyễn Trần Công Huy — December 2026*
+*Nguyễn Trần Công Huy ([ORCID: 0009-0007-5115-9272](https://orcid.org/0009-0007-5115-9272)) — December 2026*
 
 *Repository: [`https://github.com/NTCHuy/MobileThermo`](https://github.com/NTCHuy/MobileThermo)*
 

@@ -4,7 +4,8 @@
   "description": "MobileThermo is an open-source, offline-first Android physics instrument (API 24-35) that detects surrounding ambient temperature changes (ΔT) on commodity smartphones using only built-in components: loudspeaker, microphone, battery thermistor, power-management telemetry, and IMU. It fuses continuous-wave near-ultrasonic acoustic phase interferometry (14.0-20.5 kHz) governed by the Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model with a Joseph-form zero-order-hold two-state Thermal-RC Kalman filter, IMU calm-dwell motion gating, and tapered stationary drift calibration. Includes the accompanying 3-page technical paper (paper/MobileThermo_Paper.pdf) and a 36-test deterministic JVM and Robolectric verification suite.",
   "creators": [
     {
-      "name": "Nguyễn, Trần Công Huy"
+      "name": "Nguyễn, Trần Công Huy",
+      "orcid": "0009-0007-5115-9272"
     }
   ],
   "license": "MIT",
