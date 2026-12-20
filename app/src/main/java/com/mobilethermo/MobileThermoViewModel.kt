@@ -165,7 +165,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 val nowWall = System.currentTimeMillis()
                 val wavePoint = WaveformPoint(
                     timestampMs = nowWall,
-                    deltaTC = if (fused.deltaTC.isFinite()) fused.deltaTC else 0.0,
+                    deltaTC = fused.deltaTC,
                     snrDb = if (acoustic.snrDb.isFinite()) acoustic.snrDb else null
                 )
                 val waveSnapshot = synchronized(waveformBuffer) {

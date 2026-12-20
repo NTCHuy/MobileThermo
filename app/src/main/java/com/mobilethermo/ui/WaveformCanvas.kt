@@ -242,7 +242,7 @@ fun DualTraceWaveformCard(
                     fillPath.lineTo(firstDeltaX, midY)
                     fillPath.close()
 
-                    val lastVal = visible.last().deltaTC
+                    val lastVal = visible.lastOrNull { it.deltaTC.isFinite() }?.deltaTC ?: 0.0
                     val traceColor = when {
                         abs(lastVal) < 0.05 -> ThermoColors.NeutralWhite
                         lastVal > 0.0 -> ThermoColors.WarmingAmber

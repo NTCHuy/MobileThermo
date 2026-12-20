@@ -1,37 +1,101 @@
-name: Release
+name: Release APK to Tag
 
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach APKs to (e.g. v1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
+    name: Build, Verify & Upload APKs to GitHub Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x ./gradlew
-      - run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
-      - name: Package Release Artifacts
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests (JVM physics & Robolectric zero-sensor)
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Run strict Android Lint
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Build Debug & R8-Minified Release APKs
+        run: ./gradlew assembleDebug assembleRelease --stacktrace
+
+      - name: Verify zero INTERNET permission in built APKs
         run: |
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          for APK in app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release-unsigned.apk; do
+            echo "Inspecting $APK..."
+            if "$AAPT2" dump badging "$APK" | grep -q "android.permission.INTERNET"; then
+              echo "ERROR: INTERNET permission detected in $APK!"
+              exit 1
+            fi
+          done
+          "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 15
+
+      - name: Package release artifacts & SHA-256 checksums
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/MobileThermo-${GITHUB_REF_NAME}-debug.apk"
-          if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/MobileThermo-${GITHUB_REF_NAME}-release-unsigned.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/MobileThermo-${TAG}-debug.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/MobileThermo-${TAG}-release-unsigned.apk"
+          if [ -f paper/MobileThermo_Paper.pdf ]; then
+            cp paper/MobileThermo_Paper.pdf "dist/MobileThermo_Paper.pdf"
           fi
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
-      - uses: softprops/action-gh-release@v2
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload APKs & Paper to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MobileThermo ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/*.apk
+            dist/MobileThermo-${{ steps.meta.outputs.tag }}-debug.apk
+            dist/MobileThermo-${{ steps.meta.outputs.tag }}-release-unsigned.apk
+            dist/MobileThermo_Paper.pdf
             dist/SHA256SUMS.txt

@@ -22,11 +22,11 @@ import kotlin.math.sqrt
 class MotionGateEngine(context: Context) : SensorEventListener {
 
     data class MotionReading(
-        val accelVarianceM2S4: Double = 0.0,
-        val gyroNormRadS: Double = 0.0,
-        val tiltDegrees: Double = 0.0,
+        val accelVarianceM2S4: Double = Double.NaN,
+        val gyroNormRadS: Double = Double.NaN,
+        val tiltDegrees: Double = Double.NaN,
         val isAcousticGateOpen: Boolean = false,
-        val regime: DeviceMotionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+        val regime: DeviceMotionRegime = DeviceMotionRegime.IN_MOTION,
         val sensorsAvailable: Boolean = false
     )
 
@@ -62,8 +62,11 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         gyro?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
 
         _reading.value = MotionReading(
+            accelVarianceM2S4 = if (hasMotionSensor) 0.0 else Double.NaN,
+            gyroNormRadS = if (hasMotionSensor) 0.0 else Double.NaN,
+            tiltDegrees = if (hasMotionSensor) 0.0 else Double.NaN,
             isAcousticGateOpen = gateOpen,
-            regime = DeviceMotionRegime.STATIONARY_FLAT,
+            regime = if (hasMotionSensor) DeviceMotionRegime.STATIONARY_FLAT else DeviceMotionRegime.IN_MOTION,
             sensorsAvailable = hasMotionSensor
         )
     }
