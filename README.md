@@ -129,7 +129,7 @@ MobileThermo unifies these two modalities in a transparent, reproducible, offlin
 
 1. **Exact Moist-Air Acoustic Phase Interferometry:** A coherent Hann-windowed I/Q lock-in demodulator with wrapped double-precision phase accumulators (immune to long-run precision loss over $10^7+$ samples) coupled to Cramer's 16-term equation [\[1\]](#ref-1).
 
-2. **Joseph-Form ZOH Thermal-RC Kalman Anchor:** A two-state Kalman filter with OEM-agnostic battery current normalization ($\mu\text{A}$/$\text{mA}$), continuous plug/unplug self-heating power modeling, and guaranteed positive semi-definite covariance updates.
+2. **Joseph-Form ZOH Thermal-RC Kalman Anchor:** A two-state Kalman filter with OEM-agnostic battery current normalization ($`\mu\text{A}/\text{mA}`$), continuous plug/unplug self-heating power modeling, and guaranteed positive semi-definite covariance updates.
 
 3. **IMU Posture Gating & Honest Uncertainty:** A 450 ms calm-dwell motion gate, relock re-anchoring, and real-time 95% expanded uncertainty ($U_{95}$) that explicitly penalizes charging, hand-holding, and acoustic calibration drift.
 
@@ -139,19 +139,23 @@ MobileThermo unifies these two modalities in a transparent, reproducible, offlin
 
 Following Cramer [\[1\]](#ref-1) (Table I, Eqs. 1–5; valid $0\text{–}30^\circ\text{C}$, $75\text{–}102\text{ kPa}$), the speed of sound $c(T, p, x_w, x_c)$ in moist air as a function of temperature $T$ ($^\circ\text{C}$), pressure $p$ (Pa), water-vapor mole fraction $x_w$, and $\text{CO}_2$ mole fraction $x_c$ is:
 
-$$
-\begin{aligned} c &= a_0 + a_1 T + a_2 T^2 + (a_3 + a_4 T + a_5 T^2)x_w \\ &\quad + (a_6 + a_7 T + a_8 T^2)p + (a_9 + a_{10} T + a_{11} T^2)x_c \\ &\quad + a_{12} x_w^2 + a_{13} p^2 + a_{14} x_c^2 + a_{15} x_w p x_c \end{aligned}
-$$
+```math
+\begin{aligned}
+c &= a_0 + a_1 T + a_2 T^2 + (a_3 + a_4 T + a_5 T^2)x_w \\
+  &\quad + (a_6 + a_7 T + a_8 T^2)p + (a_9 + a_{10} T + a_{11} T^2)x_c \\
+  &\quad + a_{12} x_w^2 + a_{13} p^2 + a_{14} x_c^2 + a_{15} x_w p x_c
+\end{aligned}
+```
 
-where $a_0 \dots a_{15}$ are Cramer's 16 empirical coefficients (implemented verbatim in `CramerAcoustics.kt`) and $x_w = \mathrm{RH}\cdot f(p,T)\cdot p_{\mathrm{sv}}(T)/p$ is computed via the Davis (1992) CIPM-81/91 saturation vapor pressure and enhancement factor. At standard indoor conditions ($T_0 = 20^\circ\text{C}$, $50\%$ RH, $p = 101{,}325\text{ Pa}$, $x_c = 420\text{ ppm}$), Eq. (1) yields $c_0 = 343.985\text{ m/s}$ and constant-composition partial derivative $(\partial c / \partial T)_{x_w} = 0.5858\text{ m/(s}\cdot\text{K)}$ (compared to $(\partial c/\partial T)_{\mathrm{RH}} = 0.625\text{ m/(s}\cdot\text{K)}$ at constant relative humidity).
+where $`a_0 \dots a_{15}`$ are Cramer's 16 empirical coefficients (implemented verbatim in `CramerAcoustics.kt`) and $`x_w = \mathrm{RH}\cdot f(p,T)\cdot p_{\mathrm{sv}}(T)/p`$ is computed via the Davis (1992) CIPM-81/91 saturation vapor pressure and enhancement factor. At standard indoor conditions ($`T_0 = 20^\circ\text{C}`$, $`50\%`$ RH, $`p = 101{,}325\text{ Pa}`$, $`x_c = 420\text{ ppm}`$), Eq. (1) yields $`c_0 = 343.985\text{ m/s}`$ and constant-composition partial derivative $`(\partial c / \partial T)_{x_w} = 0.5858\text{ m/(s}\cdot\text{K)}`$ (compared to $`(\partial c/\partial T)_{\mathrm{RH}} = 0.625\text{ m/(s}\cdot\text{K)}`$ at constant relative humidity).
 
 ##### 2.2 CW Ultrasonic Phase Interferometry
 
 For a speaker-to-microphone acoustic propagation path of length $L$ (typically $0.10\text{–}0.15\text{ m}$ across a smartphone chassis), a temperature change of $\Delta T = 0.1\text{ K}$ alters time-of-flight by only $\Delta\tau \approx 69.3\text{ ns}$ — requiring $>14.4\text{ MHz}$ sampling for direct pulse ToF. Instead, MobileThermo radiates a low-amplitude ($\le -20\text{ dBFS}$) CW carrier $f_0 \in [14.0, 20.5]\text{ kHz}$ and tracks carrier phase via Hann-windowed coherent I/Q demodulation over 100 ms blocks ($N = 4{,}800$ samples at $48\text{ kHz}$) [\[3\]](#ref-3), [\[4\]](#ref-4):
 
-$$
+```math
 \Delta\phi = 2\pi f_0 L \left(\frac{1}{c_0} - \frac{1}{c(T)}\right) \approx \underbrace{\frac{2\pi f_0 L}{c_0^2}\left(\frac{\partial c}{\partial T}\right)_{x_w}}_{S_\phi} \Delta T
-$$
+```
 
 **Table I — Exact Acoustic Phase Sensitivity (**$T_0 = 20^\circ\text{C}$**,** $50\%$ **RH,** $c_0 = 343.985\text{ m/s}$**):**
 
@@ -168,35 +172,35 @@ Because $80.2\text{ K}$ far exceeds indoor temperature swings, phase unwrapping 
 
 Acoustic phase interferometry measures relative $\Delta T$ with sub-second responsiveness but cannot provide absolute $T_{\mathrm{amb}}$ and must be gated during device motion. Following Overeem et al. [\[2\]](#ref-2), Chau [\[6\]](#ref-6), and He et al. [\[7\]](#ref-7), MobileThermo models battery temperature $T_b(t)$ via a lumped first-order thermal RC network (nominal $R_{\mathrm{th}} = 4.2\text{ K/W}$, $\tau = R_{\mathrm{th}} C_{\mathrm{th}} = 900\text{ s}$):
 
-$$
+```math
 C_{\mathrm{th}}\frac{dT_b}{dt} = -\frac{T_b - T_{\mathrm{amb}}}{R_{\mathrm{th}}} + P_{\mathrm{self}}(t)
-$$
+```
 
-Discretizing with exact zero-order hold over $\Delta t$ ($\alpha = e^{-\Delta t/\tau}$) yields the 2-state Kalman model $\mathbf{x}_k = [T_{b,k},\, T_{\mathrm{amb},k}]^\top$ with scalar battery-thermistor observation $y_k = [1,\,0]\mathbf{x}_k + v_k$:
+Discretizing with exact zero-order hold over $`\Delta t`$ ($`\alpha = e^{-\Delta t/\tau}`$) yields the 2-state Kalman model $`\mathbf{x}_k = [T_{b,k},\, T_{\mathrm{amb},k}]^\top`$ with scalar battery-thermistor observation $`y_k = [1,\,0]\mathbf{x}_k + v_k`$:
 
-$$
+```math
 \mathbf{x}_k = \begin{bmatrix} \alpha & 1-\alpha \\ 0 & 1 \end{bmatrix}\mathbf{x}_{k-1} + \begin{bmatrix} (1-\alpha)R_{\mathrm{th}} \\ 0 \end{bmatrix} P_{\mathrm{self},k-1} + \mathbf{w}_k
-$$
+```
 
-Self-heating power $P_{\mathrm{self}}$ combines continuous display/SoC baseline power, Joule dissipation ($I^2 R_{\mathrm{int}}$), and charger conversion loss across plug/unplug transitions. Measurement noise $R_{\mathrm{meas}}$ inflates $6\times$ during charging and $4\times$ when hand-held. Covariance updates use the numerically stable Joseph form $\mathbf{P}_k = (\mathbf{I}-\mathbf{K}\mathbf{H})\mathbf{P}_k^-(\mathbf{I}-\mathbf{K}\mathbf{H})^\top + \mathbf{K}R_{\mathrm{meas}}\mathbf{K}^\top$ with positive semi-definite clamping.
+Self-heating power $`P_{\mathrm{self}}`$ combines continuous display/SoC baseline power, Joule dissipation ($`I^2 R_{\mathrm{int}}`$), and charger conversion loss across plug/unplug transitions. Measurement noise $`R_{\mathrm{meas}}`$ inflates $`6\times`$ during charging and $`4\times`$ when hand-held. Covariance updates use the numerically stable Joseph form $`\mathbf{P}_k = (\mathbf{I}-\mathbf{K}\mathbf{H})\mathbf{P}_k^-(\mathbf{I}-\mathbf{K}\mathbf{H})^\top + \mathbf{K}R_{\mathrm{meas}}\mathbf{K}^\top`$ with positive semi-definite clamping.
 
 #### 3. System Architecture & Motion Gating
 
 * **Audio Pipeline:** Probes `UNPROCESSED` audio input support (falling back to `VOICE_RECOGNITION`), supports 48/44.1 kHz sample-rate fallback, routes `LEFT_ONLY` stereo output on dual-speaker devices, performs an 11-bin (3.3 s, 200 ms settle + 100 ms probe per bin) carrier sweep to avoid multipath nulls, manages `AudioFocus`, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` (when not rotating) for Android 14/15 background-microphone compliance.
 
-* **Motion Gating & Relock Continuity:** Computes rolling 25-sample linear acceleration variance ($\sigma_a^2$) and gyroscope norm ($\Vert{}\boldsymbol{\omega}\Vert{}$). Moving ($\sigma_a^2 > 0.08$ or $\Vert{}\boldsymbol{\omega}\Vert{} > 0.28\text{ rad/s}$) closes the acoustic gate immediately; reopening requires 450 ms of continuous calm ($\sigma_a^2 < 0.025$ and $\Vert{}\boldsymbol{\omega}\Vert{} < 0.12$). On relock, the fusion filter re-anchors with zero step discontinuity and smoothly blends measurement variance.
+* **Motion Gating & Relock Continuity:** Computes rolling 25-sample linear acceleration variance ($`\sigma_a^2`$) and gyroscope norm ($`\|\boldsymbol{\omega}\|`$). Moving ($`\sigma_a^2 > 0.08`$ or $`\|\boldsymbol{\omega}\| > 0.28\text{ rad/s}`$) closes the acoustic gate immediately; reopening requires 450 ms of continuous calm ($`\sigma_a^2 < 0.025`$ and $`\|\boldsymbol{\omega}\| < 0.12`$). On relock, the fusion filter re-anchors with zero step discontinuity and smoothly blends measurement variance.
 
 * **Honest Uncertainty:** Expanded uncertainty is computed as
 
-$$
+```math
 U_{95} = 1.96\sqrt{P_{\mathrm{amb}} + \sigma_{\mathrm{chg}}^2 + \sigma_{\mathrm{hand}}^2 + \sigma_{\mathrm{cal}}^2}
-$$
+```
 
-where $\sigma_{\mathrm{chg}} = 0.90\text{ K}$ when charging, $\sigma_{\mathrm{hand}} = 0.85\text{ K}$ when hand-held ($0.60\text{ K}$ in motion), and $\sigma_{\mathrm{cal}} = 0.015\text{ K/min}$ (capped at $0.80\text{ K}$) tracks uncalibrated acoustic drift.
+where $`\sigma_{\mathrm{chg}} = 0.90\text{ K}`$ when charging, $`\sigma_{\mathrm{hand}} = 0.85\text{ K}`$ when hand-held ($`0.60\text{ K}`$ in motion), and $`\sigma_{\mathrm{cal}} = 0.015\text{ K/min}`$ (capped at $`0.80\text{ K}`$) tracks uncalibrated acoustic drift.
 
 #### 4. Analytical Error Budget & Verification
 
-Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $\Delta T$ error budget ($L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}$). Software correctness is verified via 16 deterministic pure-JVM JUnit tests: exact Cramer sound-speed/humidity checks, Hann-windowed lock-in recovery of $+1.0\text{ K}$, $-2.5\text{ K}$, and $0\text{ K}$ shifts, $\pm\pi$ unwrapping, a $10.08\times 10^6$-sample wrapped-phase precision test, OEM $\mu\text{A}$/$\text{mA}$ battery current edge cases (including $5{,}000\,\mu\text{A}$ idle), continuous-time 4th-order Runge-Kutta (RK4) thermal plant convergence, and acoustic unlock/relock continuity.
+Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $`\Delta T`$ error budget ($`L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}`$). Software correctness is verified via 36 deterministic JVM & Robolectric JUnit tests: exact Cramer sound-speed/humidity checks, Hann-windowed lock-in recovery of $`+1.0\text{ K}`$, $`-2.5\text{ K}`$, and $`0\text{ K}`$ shifts, $`\pm\pi`$ unwrapping, a $`10.08\times 10^6`$-sample wrapped-phase precision test, OEM $`\mu\text{A}/\text{mA}`$ battery current edge cases (including $`5{,}000\,\mu\text{A}`$ idle), continuous-time 4th-order Runge-Kutta (RK4) thermal plant convergence, drift calibration, device catalog matching, and acoustic unlock/relock continuity.
 
 **Table II — Analytical Indoor** $1\sigma$ **Error Budget for** $\Delta T$ **(**$L = 14\text{ cm}$**,** $f_0 = 18\text{ kHz}$**,** $S_\phi = 0.0784\text{ rad/K}$**):**
 
