@@ -11,7 +11,6 @@
 <a href="https://orcid.org/0009-0007-5115-9272"><img src="https://img.shields.io/badge/ORCID-0009--0007--5115--9272-A6CE39?style=flat-square&logo=orcid&logoColor=white" alt="ORCID 0009-0007-5115-9272" /></a>
 <img src="https://img.shields.io/badge/Android-API%2024%E2%80%9335-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 24-35" />
 <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
-<img src="https://img.shields.io/badge/Offline--First-GitHub%20Catalog%20Sync-0B0F14?style=flat-square&logo=shield&logoColor=38BDF8" alt="Offline-First with Optional GitHub Catalog Sync" />
 </p>
 
 <p align="center">
