@@ -6,6 +6,8 @@
 <a href="https://github.com/NTCHuy/MobileThermo/actions/workflows/android-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NTCHuy/MobileThermo/android-ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=Android%20CI" alt="Android CI" /></a>
 <a href="https://github.com/NTCHuy/MobileThermo/releases"><img src="https://img.shields.io/github/v/release/NTCHuy/MobileThermo?style=flat-square&logo=github&color=38BDF8&label=Release" alt="Latest Release" /></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/NTCHuy/MobileThermo?style=flat-square&color=10B981&label=License" alt="MIT License" /></a>
+<a href="https://doi.org/10.5281/zenodo.25453316"><img src="https://img.shields.io/badge/Paper%20DOI-10.5281%2Fzenodo.25453316-38BDF8?style=flat-square&logo=zenodo&logoColor=white" alt="Paper DOI 10.5281/zenodo.25453316" /></a>
+<a href="https://doi.org/10.5281/zenodo.25453521"><img src="https://img.shields.io/badge/Software%20DOI-10.5281%2Fzenodo.25453521-10B981?style=flat-square&logo=zenodo&logoColor=white" alt="Software DOI 10.5281/zenodo.25453521" /></a>
 <a href="https://orcid.org/0009-0007-5115-9272"><img src="https://img.shields.io/badge/ORCID-0009--0007--5115--9272-A6CE39?style=flat-square&logo=orcid&logoColor=white" alt="ORCID 0009-0007-5115-9272" /></a>
 <img src="https://img.shields.io/badge/Android-API%2024%E2%80%9335-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 24-35" />
 <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
@@ -84,7 +86,7 @@ cd MobileThermo
 
 ## Scientific Paper (Embedded)
 
-> **PDF & LaTeX Source:** [Download MobileThermo_Paper.pdf (3 pages)](paper/MobileThermo_Paper.pdf) &nbsp;|&nbsp; [View MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)
+> **Preprint & Source:** [Zenodo Preprint (DOI: 10.5281/zenodo.25453316)](https://doi.org/10.5281/zenodo.25453316) &nbsp;|&nbsp; [Download MobileThermo_Paper.pdf (3 pages)](paper/MobileThermo_Paper.pdf) &nbsp;|&nbsp; [View MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)
 
 <table>
 <tr>
@@ -116,7 +118,7 @@ cd MobileThermo
 
 *Nguyễn Trần Công Huy ([ORCID: 0009-0007-5115-9272](https://orcid.org/0009-0007-5115-9272)) — December 2026*
 
-*Repository: [`https://github.com/NTCHuy/MobileThermo`](https://github.com/NTCHuy/MobileThermo)*
+*Repository: [`https://github.com/NTCHuy/MobileThermo`](https://github.com/NTCHuy/MobileThermo) &bull; Paper DOI: [`10.5281/zenodo.25453316`](https://doi.org/10.5281/zenodo.25453316) &bull; Software DOI: [`10.5281/zenodo.25453521`](https://doi.org/10.5281/zenodo.25453521)*
 
 #### Abstract
 
@@ -253,13 +255,24 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 ## Citation
 
 ```bibtex
-@software{nguyen2026mobilethermo,
-  title   = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
-  author  = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
-  year    = {2026},
-  version = {1.0.1},
-  url     = {https://github.com/NTCHuy/MobileThermo},
-  license = {MIT}
+@misc{nguyen2026mobilethermo_paper,
+  title     = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion},
+  author    = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25453316},
+  url       = {https://doi.org/10.5281/zenodo.25453316}
+}
+
+@software{nguyen2026mobilethermo_software,
+  title     = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
+  author    = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
+  year      = {2026},
+  version   = {1.0.1},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25453521},
+  url       = {https://github.com/NTCHuy/MobileThermo},
+  license   = {MIT}
 }
 ```
 

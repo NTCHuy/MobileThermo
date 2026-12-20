@@ -3,6 +3,7 @@ message: "If you use MobileThermo or its accompanying technical paper in your re
 type: software
 title: "MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion"
 version: "1.0.1"
+doi: "10.5281/zenodo.25453521"
 date-released: "2026-12-20"
 license: MIT
 repository-code: "https://github.com/NTCHuy/MobileThermo"
@@ -28,3 +29,15 @@ keywords:
   - Cramer speed of sound
   - ambient temperature
   - Android
+preferred-citation:
+  type: article
+  title: "MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion"
+  authors:
+    - family-names: "Nguyễn"
+      given-names: "Trần Công Huy"
+      orcid: "https://orcid.org/0009-0007-5115-9272"
+  year: 2026
+  doi: "10.5281/zenodo.25453316"
+  url: "https://doi.org/10.5281/zenodo.25453316"
+  publisher:
+    name: "Zenodo"
