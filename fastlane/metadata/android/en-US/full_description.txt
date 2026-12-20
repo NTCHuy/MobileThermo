@@ -1,6 +1,6 @@
 MobileThermo is an open-source precision acoustic and thermal physics instrument for Android. Using only ordinary smartphone components (speaker, microphone, battery thermistor, and IMU), it detects changes in surrounding ambient temperature via motion-gated ultrasonic phase interferometry and Thermal-RC deconvolution.
 
-- 100% offline with zero INTERNET permission
+- Offline-first with zero telemetry (optional read-only HTTPS sync for the phone hardware catalog)
 - Real-time ΔT, ambient estimate with 95% uncertainty bounds, and confidence score
 - Live dual-trace Compose oscilloscope and RFC 4180 CSV export
 - Honest physics with zero fabricated readings

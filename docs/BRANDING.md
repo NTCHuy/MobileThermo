@@ -11,7 +11,7 @@
 | Thermal Cyan | `#38BDF8` | Cooling (`ΔT < 0`) & active acoustic channel |
 | Equilibrium Slate | `#94A3B8` | Neutral labels, zero-axis, reticle ticks |
 | Warm Amber | `#F59E0B` | Warming (`ΔT > 0`) & motion/caution state |
-| Thermal Coral | `#F43F5E` | Steep warming / low confidence |
+| Thermal Coral | `#FB7185` | Steep warming / low confidence |
 | Signal Emerald | `#10B981` | Stationary lock / high confidence |
 
 ## Typography & UI Rule

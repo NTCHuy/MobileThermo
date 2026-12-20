@@ -6,6 +6,7 @@
 <a href="https://github.com/NTCHuy/MobileThermo/actions/workflows/android-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NTCHuy/MobileThermo/android-ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=Android%20CI" alt="Android CI" /></a>
 <a href="https://github.com/NTCHuy/MobileThermo/releases"><img src="https://img.shields.io/github/v/release/NTCHuy/MobileThermo?style=flat-square&logo=github&color=38BDF8&label=Release" alt="Latest Release" /></a>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/NTCHuy/MobileThermo?style=flat-square&color=10B981&label=License" alt="MIT License" /></a>
+<a href="https://orcid.org/0009-0007-5115-9272"><img src="https://img.shields.io/badge/ORCID-0009--0007--5115--9272-A6CE39?style=flat-square&logo=orcid&logoColor=white" alt="ORCID 0009-0007-5115-9272" /></a>
 <img src="https://img.shields.io/badge/Android-API%2024%E2%80%9335-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 24-35" />
 <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
 <img src="https://img.shields.io/badge/Offline--First-GitHub%20Catalog%20Sync-0B0F14?style=flat-square&logo=shield&logoColor=38BDF8" alt="Offline-First with Optional GitHub Catalog Sync" />
