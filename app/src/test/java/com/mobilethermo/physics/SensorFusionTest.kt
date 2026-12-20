@@ -127,4 +127,43 @@ class SensorFusionTest {
         assertTrue(ideal.uncertainty95C < worst.uncertainty95C)
         assertTrue(ideal.confidence0to100 > worst.confidence0to100)
     }
+
+    @Test
+    fun sensorFusion_pureAcousticModeWorksWhenBatteryThermalRcDisabled() {
+        val fusion = SensorFusionFilter()
+        // First acoustic frame anchors at 0.0 (relock re-anchor), T_amb stays NaN
+        val f0 = fusion.update(
+            dtSec = 0.5,
+            rcAmbientC = Double.NaN,
+            rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = 0.4,
+            acousticSnrDb = 30.0,
+            acousticGateOpen = true,
+            hwAmbientC = null,
+            isCharging = false,
+            motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.0
+        )
+        org.junit.Assert.assertTrue(f0.acousticActive)
+        org.junit.Assert.assertFalse(f0.thermalRcActive)
+        org.junit.Assert.assertTrue(f0.ambientEstimateC.isNaN())
+        org.junit.Assert.assertEquals(0.0, f0.deltaTC, 1e-6)
+
+        // Subsequent acoustic steps accumulate relative deltaT cleanly with zero battery input
+        val f1 = fusion.update(
+            dtSec = 0.5,
+            rcAmbientC = Double.NaN,
+            rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = 0.35,
+            acousticSnrDb = 30.0,
+            acousticGateOpen = true,
+            hwAmbientC = null,
+            isCharging = false,
+            motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.5
+        )
+        org.junit.Assert.assertEquals(0.35, f1.deltaTC, 1e-6)
+        org.junit.Assert.assertTrue(f1.ambientEstimateC.isNaN())
+        org.junit.Assert.assertTrue(f1.uncertainty95C.isFinite())
+    }
 }

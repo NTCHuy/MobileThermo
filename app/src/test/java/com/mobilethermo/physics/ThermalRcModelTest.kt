@@ -115,4 +115,18 @@ class ThermalRcModelTest {
         estIdle.reset()
         assertTrue(estIdle.tAmbEstC.isNaN())
     }
+
+    @Test
+    fun thermalRcKalman_suppressesShortTermThermistorQuantizationDrift() {
+        val est = ThermalRcKalmanEstimator()
+        val t0 = est.update(21.5, 0.41, 0.5, isCharging = false, motionRegime = DeviceMotionRegime.IN_MOTION)
+        // Simulate a 0.2 C battery thermistor step-down over 22 seconds (44 ticks at 0.5 s)
+        var latest = t0
+        for (i in 1..44) {
+            val tb = (21.5 - 0.2 * (i / 44.0)).coerceAtLeast(21.3)
+            latest = est.update(tb, 0.41, 0.5, isCharging = false, motionRegime = DeviceMotionRegime.IN_MOTION)
+        }
+        val drift = kotlin.math.abs(latest - t0)
+        assertTrue("Expected < 1.0 C drift from 0.2 C battery step, got $drift C", drift < 1.0)
+    }
 }

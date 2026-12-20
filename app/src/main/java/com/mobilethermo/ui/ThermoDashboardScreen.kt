@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,7 +21,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,8 +44,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.mobilethermo.engine.AcousticInterferometerEngine
+import com.mobilethermo.physics.CalibrationDepth
+import com.mobilethermo.physics.DriftCalibrator
 import com.mobilethermo.ui.theme.ThermoColors
 import com.mobilethermo.ui.theme.ThermoTypography
 import java.util.Locale
@@ -74,6 +75,12 @@ enum class TemperatureUnit(val symbol: String) {
         val value = if (this == CELSIUS) uC else uC * 9.0 / 5.0
         return String.format(Locale.US, "%.2f", value)
     }
+
+    fun formatDriftPerMin(driftCPerMin: Double): String {
+        if (!driftCPerMin.isFinite()) return "--"
+        val value = if (this == CELSIUS) driftCPerMin else driftCPerMin * 9.0 / 5.0
+        return String.format(Locale.US, "%+.3f %s/m", value, symbol)
+    }
 }
 
 data class ThermoUiState(
@@ -87,12 +94,19 @@ data class ThermoUiState(
     val acousticEnabled: Boolean = false,
     val acousticStatus: AcousticInterferometerEngine.Status = AcousticInterferometerEngine.Status.IDLE,
     val thermalRcActive: Boolean = false,
+    val thermalRcEnabled: Boolean = true,
     val hwThermActive: Boolean = false,
     val batteryTempC: Double = Double.NaN,
     val selfHeatPowerW: Double = Double.NaN,
     val carrierFreqHz: Double = 18_000.0,
     val snrDb: Double = Double.NaN,
     val imuVariance: Double = Double.NaN,
+    val isCalibrating: Boolean = false,
+    val activeCalibrationDepth: CalibrationDepth? = null,
+    val calibrationRemainingSec: Int = 0,
+    val calibrationProgress: Float = 0f,
+    val completedCalibrationDepth: CalibrationDepth? = null,
+    val appliedDriftRateCPerMin: Double = 0.0,
     val samples: List<WaveformPoint> = emptyList()
 )
 
@@ -103,12 +117,17 @@ fun ThermoDashboardScreen(
     onZero: () -> Unit,
     onSweep: () -> Unit,
     onAcousticToggle: (Boolean) -> Unit,
+    onThermalRcToggle: (Boolean) -> Unit,
     onAcousticDenied: () -> Unit,
     onExportCsv: () -> Unit,
+    onStartCalibration: (CalibrationDepth) -> Unit = {},
+    onCancelCalibration: () -> Unit = {},
+    onClearCalibration: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var showCalDialog by rememberSaveable { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -163,7 +182,10 @@ fun ThermoDashboardScreen(
     ) {
         TopStatusBar(
             state = state,
-            onToggleUnit = onToggleUnit
+            onToggleUnit = onToggleUnit,
+            onToggleAcoustic = { requestOrToggleAcoustic(!state.acousticEnabled) },
+            onToggleThermalRc = { onThermalRcToggle(!state.thermalRcEnabled) },
+            onOpenCalibration = { showCalDialog = true }
         )
 
         BoxWithConstraints(
@@ -223,12 +245,34 @@ fun ThermoDashboardScreen(
             onExportCsv = onExportCsv
         )
     }
+
+    if (showCalDialog) {
+        CalibrationDepthDialog(
+            state = state,
+            onSelectDepth = { depth ->
+                onStartCalibration(depth)
+                showCalDialog = false
+            },
+            onStop = {
+                onCancelCalibration()
+                showCalDialog = false
+            },
+            onClear = {
+                onClearCalibration()
+                showCalDialog = false
+            },
+            onDismiss = { showCalDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun TopStatusBar(
     state: ThermoUiState,
-    onToggleUnit: () -> Unit
+    onToggleUnit: () -> Unit,
+    onToggleAcoustic: () -> Unit,
+    onToggleThermalRc: () -> Unit,
+    onOpenCalibration: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -315,17 +359,42 @@ private fun TopStatusBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            ChannelPill(
+            ChannelTogglePill(
                 label = "ACOUSTIC",
-                active = state.acousticActive,
-                activeColor = ThermoColors.CoolingCyan
+                enabled = state.acousticEnabled,
+                active = state.acousticActive || state.acousticEnabled,
+                activeColor = ThermoColors.CoolingCyan,
+                onClickLabel = if (state.acousticEnabled) "Disable acoustic sensor" else "Enable acoustic sensor",
+                onClick = onToggleAcoustic
             )
-            ChannelPill(
-                label = "THERMAL-RC",
+            ChannelTogglePill(
+                label = if (state.thermalRcEnabled) "BATT ON" else "BATT OFF",
+                enabled = state.thermalRcEnabled,
                 active = state.thermalRcActive,
-                activeColor = ThermoColors.ActiveEmerald
+                activeColor = ThermoColors.ActiveEmerald,
+                onClickLabel = if (state.thermalRcEnabled) "Disable battery thermal sensor" else "Enable battery thermal sensor",
+                onClick = onToggleThermalRc
+            )
+            val calLabel = when {
+                state.isCalibrating -> "CAL ${DriftCalibrator.formatRemaining(state.calibrationRemainingSec)}"
+                state.completedCalibrationDepth != null -> "CAL ${state.completedCalibrationDepth.label}"
+                else -> "CAL"
+            }
+            val calColor = when {
+                state.isCalibrating -> ThermoColors.WarmingAmber
+                state.completedCalibrationDepth != null -> ThermoColors.ActiveEmerald
+                else -> ThermoColors.TextSecondary
+            }
+            ChannelTogglePill(
+                label = calLabel,
+                enabled = state.isCalibrating || state.completedCalibrationDepth != null,
+                active = state.isCalibrating || state.completedCalibrationDepth != null,
+                activeColor = calColor,
+                onClickLabel = "Configure calibration depth",
+                onClick = onOpenCalibration
             )
             if (state.hwThermActive) {
                 ChannelPill(
@@ -374,6 +443,205 @@ private fun ChannelPill(
 }
 
 @Composable
+private fun ChannelTogglePill(
+    label: String,
+    enabled: Boolean,
+    active: Boolean,
+    activeColor: Color,
+    onClickLabel: String,
+    onClick: () -> Unit
+) {
+    val fg = when {
+        !enabled -> ThermoColors.TextMuted
+        active -> activeColor
+        else -> ThermoColors.TextSecondary
+    }
+    val border = if (enabled && active) activeColor.copy(alpha = 0.55f) else ThermoColors.Border
+    val bg = if (enabled && active) activeColor.copy(alpha = 0.12f) else ThermoColors.Surface
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minHeight = 36.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(
+                role = Role.Switch,
+                onClickLabel = onClickLabel,
+                onClick = onClick
+            )
+            .semantics(mergeDescendants = true) {
+                stateDescription = if (enabled) "On" else "Off"
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(bg)
+                .border(1.dp, border, RoundedCornerShape(6.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(fg)
+            )
+            Text(
+                text = label,
+                style = ThermoTypography.Pill,
+                color = fg,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun CalibrationDepthDialog(
+    state: ThermoUiState,
+    onSelectDepth: (CalibrationDepth) -> Unit,
+    onStop: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThermoColors.Surface)
+                .border(1.dp, ThermoColors.Border, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "CALIBRATION",
+                    style = ThermoTypography.BrandTitle,
+                    color = ThermoColors.TextPrimary
+                )
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button, onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "×",
+                        style = ThermoTypography.MetricValue,
+                        color = ThermoColors.TextSecondary
+                    )
+                }
+            }
+
+            if (state.isCalibrating && state.activeCalibrationDepth != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${state.activeCalibrationDepth.label} SOAK",
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.WarmingAmber
+                    )
+                    Text(
+                        text = DriftCalibrator.formatRemaining(state.calibrationRemainingSec),
+                        style = ThermoTypography.MetricValue,
+                        color = ThermoColors.WarmingAmber
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(ThermoColors.SurfaceElevated)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(state.calibrationProgress.coerceIn(0f, 1f))
+                            .height(3.dp)
+                            .background(ThermoColors.WarmingAmber)
+                    )
+                }
+            } else if (state.completedCalibrationDepth != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "ACTIVE · ${state.completedCalibrationDepth.label}",
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.ActiveEmerald
+                    )
+                    Text(
+                        text = state.unit.formatDriftPerMin(state.appliedDriftRateCPerMin),
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.TextSecondary
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CalibrationDepth.entries.forEach { depth ->
+                    val isSelected = state.activeCalibrationDepth == depth ||
+                        (!state.isCalibrating && state.completedCalibrationDepth == depth)
+                    val accent = when {
+                        state.activeCalibrationDepth == depth -> ThermoColors.WarmingAmber
+                        isSelected -> ThermoColors.ActiveEmerald
+                        else -> null
+                    }
+                    ActionButton(
+                        label = depth.label,
+                        contentDesc = "Calibrate ${depth.label}",
+                        accent = accent,
+                        onClick = { onSelectDepth(depth) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (state.isCalibrating || state.completedCalibrationDepth != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (state.isCalibrating) {
+                        ActionButton(
+                            label = "STOP",
+                            contentDesc = "Stop active calibration",
+                            accent = ThermoColors.WarmingCoral,
+                            onClick = onStop,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (state.completedCalibrationDepth != null) {
+                        ActionButton(
+                            label = "CLEAR",
+                            contentDesc = "Clear applied drift calibration",
+                            accent = null,
+                            onClick = onClear,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun HeroTelemetryCard(state: ThermoUiState) {
     val deltaColor = when {
         !state.deltaTC.isFinite() -> ThermoColors.TextMuted
@@ -401,11 +669,23 @@ private fun HeroTelemetryCard(state: ThermoUiState) {
                 style = ThermoTypography.MetricLabel,
                 color = ThermoColors.TextSecondary
             )
-            Text(
-                text = "CONF ${state.confidence}%",
-                style = ThermoTypography.Pill,
-                color = ThermoColors.TextSecondary
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (state.isCalibrating) {
+                    Text(
+                        text = "CAL ${DriftCalibrator.formatRemaining(state.calibrationRemainingSec)}",
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.WarmingAmber
+                    )
+                }
+                Text(
+                    text = "CONF ${state.confidence}%",
+                    style = ThermoTypography.Pill,
+                    color = ThermoColors.TextSecondary
+                )
+            }
         }
 
         Row(

@@ -2,6 +2,7 @@ package com.mobilethermo
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -20,6 +21,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -33,7 +35,11 @@ class MainActivity : ComponentActivity() {
                     onZero = viewModel::zeroCalibrate,
                     onSweep = viewModel::triggerCarrierSweep,
                     onAcousticToggle = viewModel::setAcousticEnabled,
+                    onThermalRcToggle = viewModel::setThermalRcEnabled,
                     onAcousticDenied = viewModel::onAcousticPermissionDenied,
+                    onStartCalibration = viewModel::startCalibration,
+                    onCancelCalibration = viewModel::cancelCalibration,
+                    onClearCalibration = viewModel::clearCalibration,
                     onExportCsv = {
                         lifecycleScope.launch {
                             viewModel.buildCsvShareIntent()?.let { shareIntent ->

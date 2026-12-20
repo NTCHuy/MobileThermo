@@ -66,9 +66,9 @@ object BatteryCurrentNormalizer {
 class ThermalRcKalmanEstimator(
     private val nominalRthKPerW: Double = 4.2,
     private val nominalTauSec: Double = 900.0,
-    private val processNoiseTbC2PerSec: Double = 1e-4,
-    private val processNoiseTambC2PerSec: Double = 1.5e-3,
-    private val measNoiseBaseC2: Double = 0.04
+    private val processNoiseTbC2PerSec: Double = 5e-4,
+    private val processNoiseTambC2PerSec: Double = 6e-5,
+    private val measNoiseBaseC2: Double = 0.16
 ) {
     var tbEstC: Double = Double.NaN
         private set
@@ -123,7 +123,7 @@ class ThermalRcKalmanEstimator(
             tAmbEstC = tbMeasC - rTh * pSafe
             lastTbMeas = tbMeasC
             p00 = 0.25
-            p01 = 0.10
+            p01 = 0.05
             p11 = 4.0
             varianceAmbC2 = p11
             return tAmbEstC
@@ -204,6 +204,8 @@ class SensorFusionFilter {
     private var pAmb = 4.0
     private var wasAcousticActive = false
     private var acousticBlend = 0.0
+    private var acousticOnlyDeltaC = 0.0
+    private var acousticOnlyVarC2 = 0.04
 
     fun reset() {
         initialized = false
@@ -212,6 +214,8 @@ class SensorFusionFilter {
         pAmb = 4.0
         wasAcousticActive = false
         acousticBlend = 0.0
+        acousticOnlyDeltaC = 0.0
+        acousticOnlyVarC2 = 0.04
     }
 
     /** Zero the relative deltaT baseline at the current fused ambient estimate. */
@@ -219,6 +223,8 @@ class SensorFusionFilter {
         if (initialized && fusedAmbC.isFinite()) {
             baselineAmbC = fusedAmbC
         }
+        acousticOnlyDeltaC = 0.0
+        acousticOnlyVarC2 = 0.04
     }
 
     fun update(
@@ -257,6 +263,29 @@ class SensorFusionFilter {
         }
 
         if (!initialized) {
+            // Pure Acoustic Relative-DeltaT mode (e.g., when Battery Thermal-RC is switched OFF)
+            if (acousticUsable) {
+                val safeStep = if (!wasAcousticActive) 0.0 else acousticDeltaStepC.coerceIn(-3.0, 3.0)
+                acousticOnlyDeltaC += safeStep
+                val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(14.0, 45.0)) / 10.0)
+                val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
+                acousticOnlyVarC2 = (acousticOnlyVarC2 + 0.002 * dt + acousticNoiseVar).coerceAtMost(4.0)
+                wasAcousticActive = true
+                acousticBlend = 1.0
+                val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
+                val sigmaCal = (0.015 * safeMin).coerceAtMost(0.80)
+                val u95 = (1.96 * sqrt(acousticOnlyVarC2 + sigmaCal * sigmaCal)).coerceIn(0.15, 12.0)
+                val conf = (100.0 - u95 * 14.0 + 12.0).toInt().coerceIn(5, 98)
+                return FusionOutput(
+                    deltaTC = acousticOnlyDeltaC,
+                    ambientEstimateC = Double.NaN,
+                    uncertainty95C = u95,
+                    confidence0to100 = conf,
+                    acousticActive = true,
+                    hardwareThermistorActive = false,
+                    thermalRcActive = false
+                )
+            }
             wasAcousticActive = false
             acousticBlend = 0.0
             return FusionOutput(
