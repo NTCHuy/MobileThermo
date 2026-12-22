@@ -215,8 +215,15 @@ class FmcwChirpProcessor(
     private val curNegRe = DoubleArray(zoomCount)
     private val curNegIm = DoubleArray(zoomCount)
 
+    // Pre-allocated scratch buffers for impulsive gating & MAP peak selection (zero per-frame GC)
+    private val subRmsScratch = DoubleArray(32)
+    private val subRmsSorted = DoubleArray(32)
+    private val peakCandidates = IntArray(zoomCount)
+
     // Polarity & tracking state
     private var polarityScore = 0.0 // >0 means rightIsFar, <0 means leftIsFar
+    private var lastPolaritySet = false
+    private var lastRightIsFar = false
     private var smoothedBeatHz = Double.NaN
     private var hasLastPhase = false
     private var lastWrappedPhase = 0.0
@@ -335,6 +342,10 @@ class FmcwChirpProcessor(
 
     fun zeroBaseline(): Int = pendingZeroGen.incrementAndGet()
 
+    /** Advance pending zero generation to at least [targetGen] (monotonic across band switches). */
+    fun zeroBaseline(targetGen: Int): Int =
+        pendingZeroGen.updateAndGet { prev -> maxOf(prev + 1, targetGen) }
+
     fun reset() {
         channelMagInit = false
         channelMagEma.fill(0.0)
@@ -344,6 +355,8 @@ class FmcwChirpProcessor(
         avgPosNoiseProbe.fill(0.0)
         avgNegNoiseProbe.fill(0.0)
         polarityScore = 0.0
+        lastPolaritySet = false
+        lastRightIsFar = false
         smoothedBeatHz = Double.NaN
         hasLastPhase = false
         lastWrappedPhase = 0.0
@@ -514,10 +527,23 @@ class FmcwChirpProcessor(
 
         // Sub-window impulsive interference clamp (suppresses transient claps/bursts along chirp)
         clampImpulsiveSubwindows(mixRe, mixIm)
+        // Subtract Hann-weighted complex DC mean (0 Hz structure-borne chassis leakage) with zero phase bias
+        var wSum = 0.0
+        var dcRe = 0.0
+        var dcIm = 0.0
         for (i in 0 until frameSamples) {
             val w = hannWindow[i]
-            mixRe[i] *= w
-            mixIm[i] *= w
+            wSum += w
+            dcRe += mixRe[i] * w
+            dcIm += mixIm[i] * w
+        }
+        val invWSum = if (wSum > 1e-12) 1.0 / wSum else 0.0
+        dcRe *= invWSum
+        dcIm *= invWSum
+        for (i in 0 until frameSamples) {
+            val w = hannWindow[i]
+            mixRe[i] = (mixRe[i] - dcRe) * w
+            mixIm[i] = (mixIm[i] - dcIm) * w
         }
 
         // 5. Bidirectional Zoom-DFT centered at chirp midpoint t = T/2 (cancels integer-bin phase skew)
@@ -598,13 +624,14 @@ class FmcwChirpProcessor(
         specAvgInit = true
 
         // 6. Determine physical search window around expected STMDD & auto-detect FAR vs NEAR polarity
-        val refPath = if (calibratedPathLengthM.isFinite()) calibratedPathLengthM else nominalPathLengthM
-        val searchPathMin = if (calibratedPathLengthM.isFinite()) {
+        val isCalibrated = calibratedPathLengthM.isFinite()
+        val refPath = if (isCalibrated) calibratedPathLengthM else nominalPathLengthM
+        val searchPathMin = if (isCalibrated) {
             (calibratedPathLengthM * 0.80).coerceAtLeast(0.03)
         } else {
             (refPath * 0.55).coerceIn(0.04, 0.12)
         }
-        val searchPathMax = if (calibratedPathLengthM.isFinite()) {
+        val searchPathMax = if (isCalibrated) {
             (calibratedPathLengthM * 1.20).coerceAtMost(0.24)
         } else {
             (refPath * 1.45).coerceIn(0.16, 0.23)
@@ -614,25 +641,41 @@ class FmcwChirpProcessor(
         val idxMin = ((fSearchMin - zoomMinHz) / zoomStepHz).toInt().coerceIn(1, zoomCount - 2)
         val idxMax = ((fSearchMax - zoomMinHz) / zoomStepHz).toInt().coerceIn(idxMin, zoomCount - 2)
 
-        var maxPosPow = 0.0
-        var maxNegPow = 0.0
+        var maxPosPeakPow = 0.0
+        var maxNegPeakPow = 0.0
+        var maxPosRawPow = 0.0
+        var maxNegRawPow = 0.0
         for (b in idxMin..idxMax) {
-            if (avgPosPower[b] > maxPosPow) maxPosPow = avgPosPower[b]
-            if (avgNegPower[b] > maxNegPow) maxNegPow = avgNegPower[b]
+            val pp = avgPosPower[b]
+            val pn = avgNegPower[b]
+            if (pp > maxPosRawPow) maxPosRawPow = pp
+            if (pn > maxNegRawPow) maxNegRawPow = pn
+            // Only genuine local maxima vote for polarity (ignores falling skirts from 0 Hz / -f_near leakage)
+            if (pp >= avgPosPower[b - 1] && pp > avgPosPower[b + 1] && pp > maxPosPeakPow) {
+                maxPosPeakPow = pp
+            }
+            if (pn >= avgNegPower[b - 1] && pn > avgNegPower[b + 1] && pn > maxNegPeakPow) {
+                maxNegPeakPow = pn
+            }
         }
+        val maxPosPow = if (maxPosPeakPow > 0.0 || maxNegPeakPow > 0.0) maxPosPeakPow else maxPosRawPow
+        val maxNegPow = if (maxPosPeakPow > 0.0 || maxNegPeakPow > 0.0) maxNegPeakPow else maxNegRawPow
         if (maxPosPow > maxNegPow * 1.15) {
             polarityScore = (polarityScore + 1.0).coerceAtMost(10.0)
         } else if (maxNegPow > maxPosPow * 1.15) {
             polarityScore = (polarityScore - 1.0).coerceAtLeast(-10.0)
         }
         val rightIsFar = polarityScore > 0.0
+        if (lastPolaritySet && rightIsFar != lastRightIsFar) {
+            // Polarity flipped: reset phase unwrapper & beat EMA so opposite spectrum cannot inject a step jump
+            hasLastPhase = false
+            smoothedBeatHz = Double.NaN
+        }
+        lastPolaritySet = true
+        lastRightIsFar = rightIsFar
         val activePower = if (rightIsFar) avgPosPower else avgNegPower
         val activeCurRe = if (rightIsFar) curPosRe else curNegRe
         val activeCurIm = if (rightIsFar) curPosIm else curNegIm
-
-        // 7. Peak selection: AcuTe+ MAP brother-peak multipath selector (WIDE) or averaged local max (SILENT)
-        val peakIdx = selectMainPeakIndex(activePower, idxMin, idxMax)
-        val peakPow = activePower[peakIdx]
 
         // Mainlobe-free out-of-band baseband noise floor (median of 16 probe bins rejects stray far echoes)
         val activeNoiseProbes = if (rightIsFar) avgPosNoiseProbe else avgNegNoiseProbe
@@ -640,15 +683,32 @@ class FmcwChirpProcessor(
         noiseSortScratch.sort()
         val medianProbe = 0.5 * (noiseSortScratch[NOISE_PROBE_COUNT / 2 - 1] + noiseSortScratch[NOISE_PROBE_COUNT / 2])
         val noiseFloor = medianProbe.coerceAtLeast(1e-18)
+
+        // 7. Peak selection: AcuTe+ MAP brother-peak multipath selector (WIDE) or averaged local max (SILENT)
+        val refC = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
+        val expectedBeatHz = if (refPath.isFinite() && refPath > 0.01) {
+            (band.bandwidthHz * refPath) / (durationSec * refC)
+        } else {
+            Double.NaN
+        }
+        val peakIdx = selectMainPeakIndex(
+            power = activePower,
+            idxMin = idxMin,
+            idxMax = idxMax,
+            noiseFloor = noiseFloor,
+            expectedBeatHz = expectedBeatHz,
+            isCalibrated = isCalibrated
+        )
+        val peakPow = activePower[peakIdx]
         val snrDb = if (peakPow <= 1e-18) -100.0 else (10.0 * (ln(peakPow / noiseFloor) / ln(10.0))).coerceIn(-100.0, 70.0)
         val isLocked = snrDb.isFinite() && snrDb >= minSnrDb
 
-        // 8. Sub-bin log-parabolic beat-frequency interpolation
+        // 8. Sub-bin log-parabolic beat-frequency interpolation (only on concave-down peak curvature)
         val pL = ln(activePower[(peakIdx - 1).coerceAtLeast(0)].coerceAtLeast(1e-18))
         val pC = ln(activePower[peakIdx].coerceAtLeast(1e-18))
         val pR = ln(activePower[(peakIdx + 1).coerceAtMost(zoomCount - 1)].coerceAtLeast(1e-18))
         val denom = (pL - 2.0 * pC + pR)
-        val deltaBin = if (abs(denom) > 1e-9) (0.5 * (pL - pR) / denom).coerceIn(-0.5, 0.5) else 0.0
+        val deltaBin = if (denom < -1e-9) (0.5 * (pL - pR) / denom).coerceIn(-0.5, 0.5) else 0.0
         val rawBeatHz = zoomMinHz + (peakIdx + deltaBin) * zoomStepHz
 
         if (isLocked && rawBeatHz.isFinite()) {
@@ -664,13 +724,12 @@ class FmcwChirpProcessor(
         val targetZeroGen = pendingZeroGen.get()
         if (isLocked) {
             // Evaluate isolated peak complex phase with consistent sign convention (dphi > 0 when T rises):
-            // If rightIsFar: s_L * s_R* has positive beat +f_d and phase +2*pi*f_c*dt -> negate so phase = -2*pi*f_c*dt
-            // If leftIsFar:  s_L * s_R* has negative beat -f_d and phase -2*pi*f_c*dt -> keep sign!
+            // Both polarities yield signedPhase = -2*pi*f_c*dt + 2*pi*f_d*(fracOffset/fs), so
+            // subtracting syncCorr cancels fractional subsample alignment jitter for BOTH rightIsFar & leftIsFar.
             val rawPhaseAtBin = atan2(activeCurIm[peakIdx], activeCurRe[peakIdx])
             val signedPhase = if (rightIsFar) -rawPhaseAtBin else rawPhaseAtBin
-            // Compensate fractional subsample sync jitter: deltaPhi_sync = 2*pi*f_d*(fracOffset/fs)
             val syncCorr = TWO_PI * rawBeatHz * (fracOffset / sampleRateHz)
-            val wrapped = CramerAcoustics.wrapPhaseRad(signedPhase + if (rightIsFar) -syncCorr else syncCorr)
+            val wrapped = CramerAcoustics.wrapPhaseRad(signedPhase - syncCorr)
 
             if (!hasLastPhase) {
                 lastWrappedPhase = wrapped
@@ -743,11 +802,19 @@ class FmcwChirpProcessor(
         val n2 = frameSamples * 2
         for (i in 0 until n2) syncRe[i] = buf2N[i]
         Radix2Fft.transform(syncRe, syncIm, inverse = false)
-        for (i in 0 until syncFftLen) {
+        // Multiply by reference conjugate and form analytic cross-correlation spectrum
+        // (zero negative frequencies) so IFFT yields a smooth, carrier-free envelope hypot(re, im).
+        val half = syncFftLen / 2
+        for (i in 0..half) {
             val sr = syncRe[i]; val si = syncIm[i]
             val rr = syncRefConjRe[i]; val ri = syncRefConjIm[i]
-            syncRe[i] = sr * rr - si * ri
-            syncIm[i] = sr * ri + si * rr
+            val scale = if (i == 0 || i == half) 1.0 else 2.0
+            syncRe[i] = (sr * rr - si * ri) * scale
+            syncIm[i] = (sr * ri + si * rr) * scale
+        }
+        for (i in (half + 1) until syncFftLen) {
+            syncRe[i] = 0.0
+            syncIm[i] = 0.0
         }
         Radix2Fft.transform(syncRe, syncIm, inverse = true)
 
@@ -755,17 +822,21 @@ class FmcwChirpProcessor(
         var bestVal = Double.NEGATIVE_INFINITY
         // Valid contiguous chirp start lies in [0, frameSamples]
         for (i in 0..frameSamples) {
-            val v = abs(syncRe[i])
+            val v = hypot(syncRe[i], syncIm[i])
             if (v > bestVal) {
                 bestVal = v
                 bestIdx = i
             }
         }
-        val vL = abs(syncRe[(bestIdx - 1).coerceAtLeast(0)])
-        val vC = abs(syncRe[bestIdx])
-        val vR = abs(syncRe[(bestIdx + 1).coerceAtMost(frameSamples)])
-        val denom = (vL - 2.0 * vC + vR)
-        val frac = if (abs(denom) > 1e-9) (0.5 * (vL - vR) / denom).coerceIn(-0.5, 0.5) else 0.0
+        val frac = if (bestIdx in 1 until frameSamples) {
+            val vL = hypot(syncRe[bestIdx - 1], syncIm[bestIdx - 1])
+            val vC = hypot(syncRe[bestIdx], syncIm[bestIdx])
+            val vR = hypot(syncRe[bestIdx + 1], syncIm[bestIdx + 1])
+            val denom = (vL - 2.0 * vC + vR)
+            if (denom < -1e-12) (0.5 * (vL - vR) / denom).coerceIn(-0.5, 0.5) else 0.0
+        } else {
+            0.0
+        }
         return bestIdx to frac
     }
 
@@ -829,10 +900,9 @@ class FmcwChirpProcessor(
      * 32 time sub-windows of the mixed baseband signal without distorting stationary air-borne tone.
      */
     private fun clampImpulsiveSubwindows(re: DoubleArray, im: DoubleArray) {
-        val subCount = 32
+        val subCount = subRmsScratch.size
         val subLen = frameSamples / subCount
         if (subLen < 16) return
-        val subRms = DoubleArray(subCount)
         for (s in 0 until subCount) {
             val base = s * subLen
             var e = 0.0
@@ -840,14 +910,15 @@ class FmcwChirpProcessor(
                 val r = re[base + k]; val i = im[base + k]
                 e += r * r + i * i
             }
-            subRms[s] = sqrt(e / subLen)
+            subRmsScratch[s] = sqrt(e / subLen)
         }
-        val sorted = subRms.sortedArray()
-        val medianRms = sorted[subCount / 2].coerceAtLeast(1e-12)
+        System.arraycopy(subRmsScratch, 0, subRmsSorted, 0, subCount)
+        subRmsSorted.sort()
+        val medianRms = subRmsSorted[subCount / 2].coerceAtLeast(1e-12)
         val capRms = medianRms * 2.8
         for (s in 0 until subCount) {
-            if (subRms[s] > capRms) {
-                val scale = capRms / subRms[s]
+            if (subRmsScratch[s] > capRms) {
+                val scale = capRms / subRmsScratch[s]
                 val base = s * subLen
                 for (k in 0 until subLen) {
                     re[base + k] *= scale
@@ -859,62 +930,109 @@ class FmcwChirpProcessor(
 
     /**
      * AcuTe+ Algorithm 1 MAP multipath peak selection:
-     * In WIDE mode (20 kHz, 1.7 cm resolution), checks each candidate local maximum (>50% of peak)
-     * for a weaker structure-borne x near-air companion "brother peak" offset by f_delta (~15..28 Hz
-     * for typical 2.5..4.5 cm speaker-to-near-mic spacing), rejecting stronger room reflections.
+     * In WIDE mode (20 kHz, 1.7 cm resolution), evaluates each significant local maximum
+     * (>= 50% of peak amplitude and >= +6 dB above baseband noise) for a strictly weaker,
+     * prominent structure-borne x near-air companion "brother peak" offset by +f_delta
+     * (~15..30 Hz for typical 2.2..4.5 cm speaker-to-near-mic spacing), combined with a gentle
+     * physical baseline prior around [expectedBeatHz] so room reflections and brother peaks
+     * themselves cannot hijack the direct air-borne path.
      */
-    private fun selectMainPeakIndex(power: DoubleArray, idxMin: Int, idxMax: Int): Int {
-        var maxPow = 0.0
-        var maxIdx = idxMin
+    private fun selectMainPeakIndex(
+        power: DoubleArray,
+        idxMin: Int,
+        idxMax: Int,
+        noiseFloor: Double,
+        expectedBeatHz: Double,
+        isCalibrated: Boolean
+    ): Int {
+        var maxRawPow = 0.0
+        var maxRawIdx = idxMin
+        var maxLocalPow = 0.0
+        var maxLocalIdx = -1
         for (b in idxMin..idxMax) {
-            if (power[b] > maxPow) {
-                maxPow = power[b]
-                maxIdx = b
+            val p = power[b]
+            if (p > maxRawPow) {
+                maxRawPow = p
+                maxRawIdx = b
+            }
+            if (p >= power[b - 1] && p > power[b + 1] && p > maxLocalPow) {
+                maxLocalPow = p
+                maxLocalIdx = b
             }
         }
+        val maxIdx = if (maxLocalIdx >= 0) maxLocalIdx else maxRawIdx
+        val maxPow = if (maxLocalIdx >= 0) maxLocalPow else maxRawPow
         if (band != ChirpBand.WIDE || maxPow <= 1e-18) return maxIdx
 
-        // Collect local maxima above 50% of max magnitude (25% of max power)
-        val candidates = ArrayList<Int>(8)
-        val powThresh = maxPow * 0.25
-        for (b in (idxMin + 1) until idxMax) {
+        // Collect distinct local maxima above 50% of max magnitude (25% of max power) and +6 dB SNR
+        val powThresh = max(maxPow * 0.25, noiseFloor * 4.0)
+        var candCount = 0
+        for (b in idxMin..idxMax) {
             val p = power[b]
-            if (p >= powThresh && p >= power[b - 1] && p >= power[b + 1]) {
-                candidates.add(b)
+            if (p >= powThresh && p >= power[b - 1] && p > power[b + 1]) {
+                peakCandidates[candCount++] = b
             }
         }
-        if (candidates.size <= 1) return maxIdx
+        if (candCount == 0) return maxIdx
+        if (candCount == 1) return peakCandidates[0]
 
-        // Expected brother-peak offset f_delta = (B / T) * (d_near / c) ~ 20 Hz (for ~3.4 cm spacing)
+        // Expected brother-peak offset f_delta = (B / T) * (d_near / c) ~ 23 Hz (for ~3.4 cm spacing)
         val expectedOffsetHz = (band.bandwidthHz / durationSec) * (0.034 / 343.0)
         val sigmaHz = 7.0
         val twoSigmaSq = 2.0 * sigmaHz * sigmaHz
         val broMinOff = ((expectedOffsetHz - 10.0) / zoomStepHz).toInt().coerceAtLeast(4)
         val broMaxOff = ((expectedOffsetHz + 12.0) / zoomStepHz).toInt().coerceAtLeast(broMinOff + 4)
 
+        val hasPrior = expectedBeatHz.isFinite() && expectedBeatHz > 1.0
+        val priorSigmaHz = if (hasPrior) {
+            (if (isCalibrated) 0.12 else 0.25) * max(expectedBeatHz, 25.0)
+        } else {
+            1.0
+        }
+        val twoPriorSigmaSq = 2.0 * priorSigmaHz * priorSigmaHz
+        val priorFloor = if (isCalibrated) 0.45 else 0.60
+
         var bestIdx = maxIdx
         var bestScore = Double.NEGATIVE_INFINITY
-        for (cIdx in candidates) {
-            val mainAmp = sqrt(power[cIdx])
-            val bStart = (cIdx + broMinOff).coerceAtMost(zoomCount - 2)
-            val bEnd = (cIdx + broMaxOff).coerceAtMost(zoomCount - 2)
-            var broIdx = -1
-            var broPow = 0.0
-            for (k in bStart..bEnd) {
-                if (power[k] > broPow && power[k] >= power[k - 1] && power[k] >= power[k + 1]) {
-                    broPow = power[k]
-                    broIdx = k
+        for (ci in 0 until candCount) {
+            val cIdx = peakCandidates[ci]
+            val mainPow = power[cIdx]
+            val mainAmp = sqrt(mainPow)
+
+            // Search strictly above cIdx for a genuine weaker companion brother peak:
+            // - Must clear baseband noise floor by >= +6 dB (noiseFloor * 4.0)
+            // - Must be >= 8% and < 95% of candidate amplitude (rejects noise ripples and
+            //   prevents an early spurious peak from claiming the stronger true main peak as its brother)
+            var bestBroEvidence = 0.0
+            val bStart = cIdx + broMinOff
+            if (bStart <= zoomCount - 2) {
+                val bEnd = (cIdx + broMaxOff).coerceAtMost(zoomCount - 2)
+                val minBroPow = max(noiseFloor * 4.0, mainPow * 0.0064) // >= +6 dB SNR & >= 0.08 * mainAmp
+                val maxBroPow = mainPow * 0.9025 // < 0.95 * mainAmp
+                for (k in bStart..bEnd) {
+                    val pk = power[k]
+                    if (pk >= minBroPow && pk <= maxBroPow && pk >= power[k - 1] && pk > power[k + 1]) {
+                        val broAmp = sqrt(pk)
+                        val broRatio = (broAmp / mainAmp).coerceIn(0.0, 0.85)
+                        val df = (k - cIdx) * zoomStepHz
+                        val distWeight = exp(-((df - expectedOffsetHz) * (df - expectedOffsetHz)) / twoSigmaSq)
+                        val evidence = broRatio * distWeight
+                        if (evidence > bestBroEvidence) {
+                            bestBroEvidence = evidence
+                        }
+                    }
                 }
             }
-            val score = if (broIdx > 0 && broPow > 1e-18) {
-                val broAmp = sqrt(broPow)
-                val df = (broIdx - cIdx) * zoomStepHz
-                val ratioBonus = (mainAmp / broAmp).coerceIn(0.5, 6.0)
-                val distPenalty = exp(-((df - expectedOffsetHz) * (df - expectedOffsetHz)) / twoSigmaSq)
-                mainAmp * (1.0 + 0.6 * ratioBonus * distPenalty)
+
+            val brotherBonus = 1.0 + 0.85 * bestBroEvidence
+            val priorWeight = if (hasPrior) {
+                val candFreqHz = zoomMinHz + cIdx * zoomStepHz
+                val dfPrior = candFreqHz - expectedBeatHz
+                priorFloor + (1.0 - priorFloor) * exp(-(dfPrior * dfPrior) / twoPriorSigmaSq)
             } else {
-                mainAmp
+                1.0
             }
+            val score = mainAmp * brotherBonus * priorWeight
             if (score > bestScore) {
                 bestScore = score
                 bestIdx = cIdx

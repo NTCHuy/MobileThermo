@@ -99,13 +99,14 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     @Volatile private var activeReferenceTempC: Double = Double.NaN
     @Volatile private var activeCalibratedPathM: Double = Double.NaN
     @Volatile private var activeChirpBand: ChirpBand = ChirpBand.SILENT
+    @Volatile private var calibrationMutatedByUser: Boolean = false
 
     // Active 12-second 1-point d_STMDD beat-frequency calibration state
     private var refCalRunning = false
     private var refCalTargetTempC = Double.NaN
     private var refCalStartMs = 0L
-    private var refCalBeatSum = 0.0
-    private var refCalBeatCount = 0
+    private var refCalBand: ChirpBand = ChirpBand.SILENT
+    private val refCalBeats = ArrayList<Double>(32)
 
     private data class SavedProfileCalibration(
         val refTempC: Double,
@@ -113,14 +114,25 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         val calibratedPathM: Double
     )
 
-    private fun readProfileCalibration(profileId: String): SavedProfileCalibration {
+    private fun calPathPrefKey(profileId: String, band: ChirpBand): String =
+        "cal_path_m_${profileId}_${band.name}"
+
+    private fun readCalibratedPathForBand(profileId: String, band: ChirpBand): Double {
+        val pathM = prefs.getFloat(calPathPrefKey(profileId, band), Float.NaN).toDouble()
+        return if (pathM.isFinite() && pathM in 0.02..0.24) pathM else Double.NaN
+    }
+
+    private fun readProfileCalibration(
+        profileId: String,
+        band: ChirpBand = activeChirpBand
+    ): SavedProfileCalibration {
         val ref = prefs.getFloat("ref_temp_c_$profileId", Float.NaN).toDouble()
         val bias = prefs.getFloat("rc_bias_c_$profileId", 0f).toDouble()
-        val pathM = prefs.getFloat("cal_path_m_$profileId", Float.NaN).toDouble()
+        val pathM = readCalibratedPathForBand(profileId, band)
         return SavedProfileCalibration(
             refTempC = if (ref.isFinite() && ref in -20.0..55.0) ref else Double.NaN,
             rcBiasC = if (bias.isFinite()) bias.coerceIn(-8.0, 8.0) else 0.0,
-            calibratedPathM = if (pathM.isFinite() && pathM in 0.02..0.24) pathM else Double.NaN
+            calibratedPathM = pathM
         )
     }
 
@@ -133,6 +145,19 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             thermalEngine.clearAmbientBiasOffset()
         }
         acousticEngine.updateCalibratedPathLength(cal.calibratedPathM.takeIf { it.isFinite() })
+    }
+
+    private fun trimmedMean(samples: List<Double>): Double {
+        if (samples.isEmpty()) return Double.NaN
+        val sorted = samples.sorted()
+        val trim = (sorted.size / 5).coerceAtMost((sorted.size - 1) / 2)
+        var sum = 0.0
+        var cnt = 0
+        for (i in trim until (sorted.size - trim)) {
+            sum += sorted[i]
+            cnt++
+        }
+        return if (cnt > 0) sum / cnt else Double.NaN
     }
 
     init {
@@ -165,21 +190,24 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 Triple(list, id, manual)
             }
             val resolved = resolveProfileForCatalog(cached, savedId, userSelected)
-            val savedCal = withContext(Dispatchers.IO) { readProfileCalibration(resolved.id) }
+            val savedCal = withContext(Dispatchers.IO) { readProfileCalibration(resolved.id, activeChirpBand) }
             val hasRemote = cached.size > DeviceHardwareCatalog.builtInProfiles.size
-            if (resolved.id != selectedProfile.id) {
+            val profileChanged = resolved.id != selectedProfile.id
+            if (profileChanged) {
                 selectedProfile = resolved
                 acousticEngine.updateSpeakerGeometry(resolved.acousticPathLengthM, resolved.hasDualSpeakers)
                 thermalEngine.updateThermalProfile(resolved.thermalRthKPerW, resolved.thermalTauSec)
             }
-            applySavedProfileCalibration(savedCal)
+            if (profileChanged || !calibrationMutatedByUser) {
+                applySavedProfileCalibration(savedCal)
+            }
             _uiState.update { prev ->
                 prev.copy(
                     selectedProfile = resolved,
                     availableProfiles = cached,
                     catalogSyncStatus = if (hasRemote) CatalogSyncStatus.SYNCED else prev.catalogSyncStatus,
-                    referenceTempC = savedCal.refTempC,
-                    calibratedPathLengthM = savedCal.calibratedPathM
+                    referenceTempC = activeReferenceTempC,
+                    calibratedPathLengthM = activeCalibratedPathM
                 )
             }
         }
@@ -199,7 +227,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 }
                 val resolved = resolveProfileForCatalog(merged, savedId, userSelected)
                 if (resolved.id != selectedProfile.id) {
-                    val savedCal = withContext(Dispatchers.IO) { readProfileCalibration(resolved.id) }
+                    val savedCal = withContext(Dispatchers.IO) { readProfileCalibration(resolved.id, activeChirpBand) }
                     selectedProfile = resolved
                     acousticEngine.updateSpeakerGeometry(resolved.acousticPathLengthM, resolved.hasDualSpeakers)
                     thermalEngine.updateThermalProfile(resolved.thermalRthKPerW, resolved.thermalTauSec)
@@ -287,8 +315,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             lastAcousticDeltaC = Double.NaN
             lastAcousticLocked = false
             refCalRunning = false
-            refCalBeatSum = 0.0
-            refCalBeatCount = 0
+            refCalBeats.clear()
         }
         _uiState.update {
             it.copy(
@@ -325,6 +352,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                     thermal.hwAmbientTempC != null -> thermal.hwAmbientTempC
                     acoustic.absoluteTempC.isFinite() -> acoustic.absoluteTempC
                     rcAmbForFusion.isFinite() -> rcAmbForFusion
+                    activeReferenceTempC.isFinite() -> activeReferenceTempC
                     else -> CramerAcoustics.DEFAULT_REF_TEMP_C
                 }
                 val rhFrac = (thermal.hwHumidityPercent ?: 50.0) / 100.0
@@ -379,29 +407,29 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                         val isStill = motion.regime != DeviceMotionRegime.IN_MOTION
                         if (isStill &&
                             acoustic.captureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC &&
+                            acoustic.chirpBand == refCalBand &&
                             acoustic.isLocked &&
                             !acoustic.windDetected &&
                             acoustic.beatFreqHz.isFinite() &&
                             acoustic.beatFreqHz > 1.0
                         ) {
-                            refCalBeatSum += acoustic.beatFreqHz
-                            refCalBeatCount++
+                            refCalBeats.add(acoustic.beatFreqHz)
                         }
                         if (elapsedSec >= REF_CAL_DURATION_SEC.toDouble()) {
                             refCalRunning = false
                             val targetRefC = refCalTargetTempC
-                            if (refCalBeatCount >= REF_CAL_MIN_SAMPLES && targetRefC.isFinite()) {
-                                val meanBeatHz = refCalBeatSum / refCalBeatCount
-                                val dCal = acousticEngine.calibratePathLengthFromBeat(meanBeatHz, targetRefC)
+                            val calBand = refCalBand
+                            if (refCalBeats.size >= REF_CAL_MIN_SAMPLES && targetRefC.isFinite() && calBand == activeChirpBand) {
+                                val robustBeatHz = trimmedMean(refCalBeats)
+                                val dCal = acousticEngine.calibratePathLengthFromBeat(robustBeatHz, targetRefC)
                                 if (dCal.isFinite()) {
                                     activeCalibratedPathM = dCal
                                     acousticEngine.updateCalibratedPathLength(dCal)
                                     val profileId = selectedProfile.id
-                                    prefs.edit().putFloat("cal_path_m_$profileId", dCal.toFloat()).apply()
+                                    prefs.edit().putFloat(calPathPrefKey(profileId, calBand), dCal.toFloat()).apply()
                                 }
                             }
-                            refCalBeatSum = 0.0
-                            refCalBeatCount = 0
+                            refCalBeats.clear()
                             if (targetRefC.isFinite()) {
                                 fusionFilter.anchorToReference(targetRefC)
                             }
@@ -529,7 +557,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             .apply()
         acousticEngine.updateSpeakerGeometry(profile.acousticPathLengthM, profile.hasDualSpeakers)
         thermalEngine.updateThermalProfile(profile.thermalRthKPerW, profile.thermalTauSec)
-        val savedCal = readProfileCalibration(profile.id)
+        val savedCal = readProfileCalibration(profile.id, activeChirpBand)
         applySavedProfileCalibration(savedCal)
         val nowMs = SystemClock.elapsedRealtime()
         synchronized(fusionLock) {
@@ -540,8 +568,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             lastAcousticLocked = false
             lastCalibrationElapsedMs = nowMs
             refCalRunning = false
-            refCalBeatSum = 0.0
-            refCalBeatCount = 0
+            refCalBeats.clear()
         }
         synchronized(waveformBuffer) { waveformBuffer.clear() }
         _uiState.update { prev ->
@@ -571,12 +598,26 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     fun toggleChirpBand() {
         val next = if (activeChirpBand == ChirpBand.SILENT) ChirpBand.WIDE else ChirpBand.SILENT
         activeChirpBand = next
+        val nextCalPath = readCalibratedPathForBand(selectedProfile.id, next)
+        activeCalibratedPathM = nextCalPath
+        acousticEngine.updateCalibratedPathLength(nextCalPath.takeIf { it.isFinite() })
         acousticEngine.setChirpBand(next)
         synchronized(fusionLock) {
             lastAcousticDeltaC = Double.NaN
             lastAcousticLocked = false
+            expectedAcousticZeroGen = 0
+            refCalRunning = false
+            refCalBeats.clear()
         }
-        _uiState.update { it.copy(chirpBand = next) }
+        _uiState.update { prev ->
+            prev.copy(
+                chirpBand = next,
+                calibratedPathLengthM = nextCalPath,
+                isCalibrating = false,
+                calibrationRemainingSec = 0,
+                calibrationProgress = 0f
+            )
+        }
     }
 
     fun zeroCalibrate() {
@@ -611,6 +652,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         val biasC = if (rawRcAmb.isFinite()) (rawRcAmb - refC).coerceIn(-8.0, 8.0) else 0.0
 
         val profileId = selectedProfile.id
+        calibrationMutatedByUser = true
         activeReferenceTempC = refC
         thermalEngine.setAmbientBiasOffset(biasC)
         prefs.edit()
@@ -631,10 +673,11 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 refCalRunning = true
                 refCalTargetTempC = refC
                 refCalStartMs = nowMs
-                refCalBeatSum = 0.0
-                refCalBeatCount = 0
+                refCalBand = activeChirpBand
+                refCalBeats.clear()
             } else {
                 refCalRunning = false
+                refCalBeats.clear()
             }
         }
         _uiState.update { prev ->
@@ -651,8 +694,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     fun cancelCalibration() {
         synchronized(fusionLock) {
             refCalRunning = false
-            refCalBeatSum = 0.0
-            refCalBeatCount = 0
+            refCalBeats.clear()
         }
         _uiState.update { prev ->
             prev.copy(
@@ -665,6 +707,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
 
     fun clearCalibration() {
         val profileId = selectedProfile.id
+        calibrationMutatedByUser = true
         activeReferenceTempC = Double.NaN
         activeCalibratedPathM = Double.NaN
         thermalEngine.clearAmbientBiasOffset()
@@ -673,11 +716,12 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             .remove("ref_temp_c_$profileId")
             .remove("rc_bias_c_$profileId")
             .remove("cal_path_m_$profileId")
+            .remove(calPathPrefKey(profileId, ChirpBand.SILENT))
+            .remove(calPathPrefKey(profileId, ChirpBand.WIDE))
             .apply()
         synchronized(fusionLock) {
             refCalRunning = false
-            refCalBeatSum = 0.0
-            refCalBeatCount = 0
+            refCalBeats.clear()
         }
         _uiState.update { prev ->
             prev.copy(
@@ -729,8 +773,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 lastAcousticDeltaC = Double.NaN
                 lastAcousticLocked = false
                 refCalRunning = false
-                refCalBeatSum = 0.0
-                refCalBeatCount = 0
+                refCalBeats.clear()
             }
             _uiState.update { prev ->
                 prev.copy(

@@ -232,8 +232,8 @@ object DeviceHardwareCatalog {
 
             val score = when {
                 normName == normModel || normFull == combined -> 100
-                normFull.contains(normModel) && normModel.length >= 5 -> 80 - (normFull.length - normModel.length).coerceAtMost(30)
-                modelTokens.size >= 2 && modelTokens.all { tok -> normFull.contains(tok) } -> 60 - (normFull.length - normModel.length).coerceAtMost(30)
+                normFull.contains(normModel) && normModel.length >= 5 -> 80 - (normFull.length - normModel.length).coerceIn(0, 30)
+                modelTokens.size >= 2 && modelTokens.all { tok -> normFull.contains(tok) } -> 60 - (normFull.length - normModel.length).coerceIn(0, 30)
                 else -> 0
             }
             if (score > bestScore) {

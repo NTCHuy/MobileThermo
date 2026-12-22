@@ -207,6 +207,7 @@ fun ThermoDashboardScreen(
         if (granted) {
             onAcousticToggle(true)
         } else {
+            pendingRefTemp = null
             pendingSweep = false
             permLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -220,6 +221,7 @@ fun ThermoDashboardScreen(
         if (granted) {
             onSweep()
         } else {
+            pendingRefTemp = null
             pendingSweep = true
             permLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }

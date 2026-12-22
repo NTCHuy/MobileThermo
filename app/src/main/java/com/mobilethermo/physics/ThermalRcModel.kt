@@ -454,7 +454,7 @@ class SensorFusionFilter {
             if (acousticUsable) {
                 val safeStep = if (!wasAcousticActive) 0.0 else acousticDeltaStepC.coerceIn(-3.0, 3.0)
                 acousticOnlyDeltaC += safeStep
-                val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(14.0, 45.0)) / 10.0)
+                val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
                 val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
                 acousticOnlyVarC2 = (acousticOnlyVarC2 + 0.002 * dt + acousticNoiseVar).coerceAtMost(4.0)
                 wasAcousticActive = true
@@ -503,7 +503,7 @@ class SensorFusionFilter {
                 acousticDeltaStepC.coerceIn(-3.0, 3.0)
             }
             fusedAmbC += safeStep
-            val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(14.0, 45.0)) / 10.0)
+            val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
             val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
             pAmb += (0.002 * dt) + acousticNoiseVar
         } else {

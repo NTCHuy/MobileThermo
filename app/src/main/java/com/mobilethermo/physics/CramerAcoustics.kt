@@ -52,9 +52,9 @@ object CramerAcoustics {
         rhFraction: Double,
         pressurePa: Double = DEFAULT_PRESSURE_PA
     ): Double {
-        val tC = tempC.coerceIn(-20.0, 60.0)
-        val rh = rhFraction.coerceIn(0.0, 1.0)
-        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val tC = (if (tempC.isFinite()) tempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val rh = (if (rhFraction.isFinite()) rhFraction else DEFAULT_RH_FRACTION).coerceIn(0.0, 1.0)
+        val p = (if (pressurePa.isFinite()) pressurePa else DEFAULT_PRESSURE_PA).coerceIn(60_000.0, 110_000.0)
         val tK = tC + 273.15
         val pSv = exp(
             1.2378847e-5 * tK * tK -
@@ -73,10 +73,10 @@ object CramerAcoustics {
         pressurePa: Double = DEFAULT_PRESSURE_PA,
         co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
     ): Double {
-        val t = tempC.coerceIn(-20.0, 60.0)
-        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
-        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
-        val xwSafe = xw.coerceIn(0.0, 0.25)
+        val t = (if (tempC.isFinite()) tempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val p = (if (pressurePa.isFinite()) pressurePa else DEFAULT_PRESSURE_PA).coerceIn(60_000.0, 110_000.0)
+        val xc = (if (co2MoleFraction.isFinite()) co2MoleFraction else DEFAULT_CO2_MOLE_FRACTION).coerceIn(0.0, 0.01)
+        val xwSafe = (if (xw.isFinite()) xw else 0.0).coerceIn(0.0, 0.25)
         return A0 +
             A1 * t +
             A2 * t * t +
@@ -110,10 +110,10 @@ object CramerAcoustics {
         pressurePa: Double = DEFAULT_PRESSURE_PA,
         co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
     ): Double {
-        val t = tempC.coerceIn(-20.0, 60.0)
-        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
-        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
-        val xwSafe = xw.coerceIn(0.0, 0.25)
+        val t = (if (tempC.isFinite()) tempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val p = (if (pressurePa.isFinite()) pressurePa else DEFAULT_PRESSURE_PA).coerceIn(60_000.0, 110_000.0)
+        val xc = (if (co2MoleFraction.isFinite()) co2MoleFraction else DEFAULT_CO2_MOLE_FRACTION).coerceIn(0.0, 0.01)
+        val xwSafe = (if (xw.isFinite()) xw else 0.0).coerceIn(0.0, 0.25)
         return A1 + 2.0 * A2 * t +
             (A4 + 2.0 * A5 * t) * xwSafe +
             (A7 + 2.0 * A8 * t) * p +
@@ -130,8 +130,8 @@ object CramerAcoustics {
         pressurePa: Double = DEFAULT_PRESSURE_PA,
         co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
     ): Double {
-        val t = tempC.coerceIn(-20.0, 60.0)
-        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val t = (if (tempC.isFinite()) tempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val p = (if (pressurePa.isFinite()) pressurePa else DEFAULT_PRESSURE_PA).coerceIn(60_000.0, 110_000.0)
         val xw = waterVaporMoleFraction(t, rhFraction, p)
         return dcDtAtFixedXw(t, xw, p, co2MoleFraction)
     }
@@ -147,7 +147,7 @@ object CramerAcoustics {
         co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
     ): Double {
         if (!targetSpeedMps.isFinite()) return Double.NaN
-        var t = initialGuessC.coerceIn(-20.0, 60.0)
+        var t = (if (initialGuessC.isFinite()) initialGuessC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
         for (iter in 0 until 4) {
             val c = speedOfSoundAtFixedXwMps(t, xw, pressurePa, co2MoleFraction)
             val dcdt = dcDtAtFixedXw(t, xw, pressurePa, co2MoleFraction)
@@ -194,6 +194,7 @@ object CramerAcoustics {
         rhFraction: Double = DEFAULT_RH_FRACTION,
         pressurePa: Double = DEFAULT_PRESSURE_PA
     ): Double {
+        if (!pathLengthM.isFinite() || !freqHz.isFinite() || pathLengthM <= 0.0 || freqHz <= 0.0) return 0.0
         val c0 = speedOfSoundMps(refTempC, rhFraction, pressurePa)
         val dcdt = dcDtConstantComposition(refTempC, rhFraction, pressurePa)
         return (2.0 * PI * freqHz * pathLengthM / (c0 * c0)) * dcdt
@@ -224,21 +225,26 @@ object CramerAcoustics {
         rhFraction: Double = DEFAULT_RH_FRACTION,
         pressurePa: Double = DEFAULT_PRESSURE_PA
     ): Double {
-        if (!deltaPhiRad.isFinite() || pathLengthM <= 1e-6 || freqHz <= 1.0) return 0.0
-        val xw = waterVaporMoleFraction(refTempC, rhFraction, pressurePa)
-        val c0 = speedOfSoundAtFixedXwMps(refTempC, xw, pressurePa)
+        if (!deltaPhiRad.isFinite() || !pathLengthM.isFinite() || !freqHz.isFinite() ||
+            pathLengthM <= 1e-6 || freqHz <= 1.0
+        ) {
+            return 0.0
+        }
+        val safeRefT = (if (refTempC.isFinite()) refTempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val xw = waterVaporMoleFraction(safeRefT, rhFraction, pressurePa)
+        val c0 = speedOfSoundAtFixedXwMps(safeRefT, xw, pressurePa)
         val denom = 2.0 * PI * freqHz * pathLengthM
         val invC1 = (1.0 / c0) - (deltaPhiRad / denom)
         if (invC1 > 1.0 / 420.0 && invC1 < 1.0 / 280.0) {
             val c1 = 1.0 / invC1
-            val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
-            val guess = if (s > 1e-12) refTempC + deltaPhiRad / s else refTempC
+            val s = phaseSensitivityRadPerK(pathLengthM, freqHz, safeRefT, rhFraction, pressurePa)
+            val guess = if (s > 1e-12) safeRefT + deltaPhiRad / s else safeRefT
             val t1 = tempFromSpeedOfSoundAtFixedXwC(c1, xw, guess, pressurePa)
             if (t1.isFinite() && t1 > -19.99 && t1 < 59.99) {
-                return t1 - refTempC
+                return t1 - safeRefT
             }
         }
-        val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
+        val s = phaseSensitivityRadPerK(pathLengthM, freqHz, safeRefT, rhFraction, pressurePa)
         return if (s > 1e-12) deltaPhiRad / s else 0.0
     }
 
@@ -254,14 +260,17 @@ object CramerAcoustics {
         rhFraction: Double = DEFAULT_RH_FRACTION,
         pressurePa: Double = DEFAULT_PRESSURE_PA
     ): Double {
-        val xw = waterVaporMoleFraction(refTempC, rhFraction, pressurePa)
-        val c0 = speedOfSoundAtFixedXwMps(refTempC, xw, pressurePa)
-        val c1 = speedOfSoundAtFixedXwMps(refTempC + deltaTC, xw, pressurePa)
+        if (!deltaTC.isFinite() || !pathLengthM.isFinite() || !freqHz.isFinite()) return 0.0
+        val safeRefT = (if (refTempC.isFinite()) refTempC else DEFAULT_REF_TEMP_C).coerceIn(-20.0, 60.0)
+        val xw = waterVaporMoleFraction(safeRefT, rhFraction, pressurePa)
+        val c0 = speedOfSoundAtFixedXwMps(safeRefT, xw, pressurePa)
+        val c1 = speedOfSoundAtFixedXwMps(safeRefT + deltaTC, xw, pressurePa)
         return 2.0 * PI * freqHz * pathLengthM * (1.0 / c0 - 1.0 / c1)
     }
 
     /** Wrap angle strictly into (-pi, pi]. */
     fun wrapPhaseRad(angleRad: Double): Double {
+        if (!angleRad.isFinite()) return 0.0
         var a = (angleRad + PI) % (2.0 * PI)
         if (a <= 0.0) a += 2.0 * PI
         return a - PI
@@ -577,6 +586,10 @@ class LockInDemodulator(
      * Returns the monotonic zero-generation ID that will appear in [FrameResult.zeroGen] once applied.
      */
     fun zeroBaseline(): Int = pendingZeroGen.incrementAndGet()
+
+    /** Advance pending zero generation to at least [targetGen] (monotonic across mode switches). */
+    fun zeroBaseline(targetGen: Int): Int =
+        pendingZeroGen.updateAndGet { prev -> maxOf(prev + 1, targetGen) }
 
     /** Flag an external audio glitch (e.g., AudioTrack underrun) so the next block re-anchors without a step jump. */
     fun markExternalGlitch() {

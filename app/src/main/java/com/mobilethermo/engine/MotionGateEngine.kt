@@ -95,11 +95,13 @@ class MotionGateEngine(context: Context) : SensorEventListener {
 
     @Synchronized
     override fun onSensorChanged(event: SensorEvent) {
+        if (event.values.size < 3) return
         when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> {
                 val ax = event.values[0].toDouble()
                 val ay = event.values[1].toDouble()
                 val az = event.values[2].toDouble()
+                if (!ax.isFinite() || !ay.isFinite() || !az.isFinite()) return
                 if (!gravityInit) {
                     gravity[0] = ax; gravity[1] = ay; gravity[2] = az
                     gravityInit = true
@@ -128,6 +130,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
                 val lx = event.values[0].toDouble()
                 val ly = event.values[1].toDouble()
                 val lz = event.values[2].toDouble()
+                if (!lx.isFinite() || !ly.isFinite() || !lz.isFinite()) return
                 pushSample(sqrt(lx * lx + ly * ly + lz * lz))
                 evaluateThrottled()
             }
@@ -135,6 +138,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
                 val gx = event.values[0].toDouble()
                 val gy = event.values[1].toDouble()
                 val gz = event.values[2].toDouble()
+                if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return
                 latestGyro = sqrt(gx * gx + gy * gy + gz * gz)
                 evaluateThrottled()
             }
@@ -142,6 +146,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     }
 
     private fun pushSample(mag: Double) {
+        if (!mag.isFinite()) return
         window[writeIdx] = mag
         writeIdx = (writeIdx + 1) % windowSize
         if (count < windowSize) count++
@@ -162,11 +167,16 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         if (movingNow) {
             gateOpen = false
             stableSinceMs = 0L
-        } else if (calmNow && !gateOpen) {
-            if (stableSinceMs == 0L) {
-                stableSinceMs = now
-            } else if (now - stableSinceMs >= 450L) {
-                gateOpen = true
+        } else if (!gateOpen) {
+            if (calmNow) {
+                if (stableSinceMs == 0L) {
+                    stableSinceMs = now
+                } else if (now - stableSinceMs >= 450L) {
+                    gateOpen = true
+                }
+            } else {
+                // Deadband vibration interrupts continuous calm dwell
+                stableSinceMs = 0L
             }
         }
 

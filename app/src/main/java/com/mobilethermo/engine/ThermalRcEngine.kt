@@ -77,10 +77,10 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     private var lastSampleElapsedMs: Long = 0L
     private var sessionForceMicroAmps: Boolean? = null
     private var registered = false
-    private var lastHeadroomPollMs: Long = 0L
-    private var cachedHeadroomNorm: Double = Double.NaN
-    private var cachedLightThreshold: Float = 0.85f
-    private var headroomThresholdsLoaded: Boolean = false
+    @Volatile private var lastHeadroomPollMs: Long = 0L
+    @Volatile private var cachedHeadroomNorm: Double = Double.NaN
+    @Volatile private var cachedLightThreshold: Float = 0.85f
+    @Volatile private var headroomThresholdsLoaded: Boolean = false
     @Volatile private var maxBrightnessScale: Double = detectSystemMaxBrightness()
     @Volatile private var ambientBiasOffsetC: Double = 0.0
 
@@ -92,6 +92,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         }
     }
 
+    @Synchronized
     fun start() {
         if (registered) return
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
@@ -131,6 +132,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         ambientBiasOffsetC = 0.0
     }
 
+    @Synchronized
     fun stop() {
         if (registered) {
             runCatching { context.unregisterReceiver(batteryReceiver) }
@@ -150,6 +152,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             snap.status == BatteryManager.BATTERY_STATUS_DISCHARGING -> BatteryChargeState.DISCHARGING
             else -> BatteryChargeState.UNKNOWN
         }
+        val isUnplugged = (snap.plugged == 0)
         val isCharging = chargeState == BatteryChargeState.CHARGING
 
         val rawCurrent = runCatching {
@@ -206,14 +209,15 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             val absCurrentA = (normCur?.absCurrentMa ?: 0.0) / 1000.0
 
             // Continuous self-heating power across plug/unplug:
-            // When discharging with a valid battery current measurement, total battery power (I * V)
-            // already includes display + SoC + radio dissipation (~75% thermalized inside the chassis).
-            // When charging or when current is unavailable, combine display baseline + Joule + charger loss.
+            // When unplugged and discharging with a valid battery current measurement, total battery
+            // power (I * V) already includes display + SoC + radio dissipation (~75% thermalized inside
+            // the chassis). When plugged in (CHARGING or FULL) or when current is unavailable, combine
+            // display baseline + Joule + charger loss.
             val elecW = absCurrentA * voltageV
             val rIntOhm = 0.08
             val jouleW = absCurrentA * absCurrentA * rIntOhm
             val chargerLossW = if (isCharging) 0.14 * elecW else 0.0
-            val pSelfW = if (!isCharging && normCur != null && elecW > 0.05) {
+            val pSelfW = if (isUnplugged && !isCharging && normCur != null && elecW > 0.05) {
                 (0.75 * elecW + jouleW).coerceIn(0.15, 18.0)
             } else {
                 (baselineW + jouleW + chargerLossW).coerceIn(0.05, 18.0)
@@ -233,7 +237,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             val stab = equilibriumTracker.update(
                 elapsedSec = nowMs / 1000.0,
                 tbC = snap.tempC,
-                isDischarging = !isCharging && chargeState != BatteryChargeState.CHARGING,
+                isDischarging = isUnplugged && !isCharging,
                 isStillFlat = motionRegime == DeviceMotionRegime.STATIONARY_FLAT,
                 isAdpfThrottled = adpfSoCSelfHeat
             )

@@ -60,6 +60,17 @@ class AcousticPhysicsTest {
     }
 
     @Test
+    fun cramerAcoustics_handlesNaNInputsSafely() {
+        assertTrue(CramerAcoustics.waterVaporMoleFraction(Double.NaN, Double.NaN, Double.NaN).isFinite())
+        assertTrue(CramerAcoustics.speedOfSoundMps(Double.NaN, Double.NaN, Double.NaN).isFinite())
+        assertEquals(0.0, CramerAcoustics.deltaTFromPhaseShiftRad(0.1, Double.NaN, 18_000.0), 1e-9)
+        assertEquals(0.0, CramerAcoustics.deltaTFromPhaseShiftRad(0.1, 0.14, Double.NaN), 1e-9)
+        assertTrue(CramerAcoustics.deltaTFromPhaseShiftRad(0.08, 0.14, 18_000.0, refTempC = Double.NaN).isFinite())
+        assertEquals(0.0, CramerAcoustics.wrapPhaseRad(Double.NaN), 1e-9)
+        assertEquals(0.0, CramerAcoustics.phaseSensitivityRadPerK(Double.NaN, 18_000.0), 1e-9)
+    }
+
+    @Test
     fun lockInDemodulator_recoversPositive1CShift() {
         verifyDeltaT(targetDeltaC = +1.0, tolC = 0.05)
     }

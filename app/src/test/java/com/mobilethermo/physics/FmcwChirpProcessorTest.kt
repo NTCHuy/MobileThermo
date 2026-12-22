@@ -203,4 +203,232 @@ class FmcwChirpProcessorTest {
         }
         assertFalse("Pure independent noise must not lock FMCW (SNR=${noiseRes!!.snrDb})", noiseRes!!.isLocked)
     }
+
+    @Test
+    fun fmcwWide_brotherPeakMapRejectsStrongBrotherPeakJumpTo124Hz() {
+        // Exact regression for the ~123.8 Hz jump in WIDE mode:
+        // d_STMDD = 0.150 m -> direct peak at ~102.2 Hz; near-mic spacing 3.2 cm -> strong brother
+        // peak at ~124.0 Hz (~64% of main amplitude, entering MAP candidates) + realistic room noise.
+        // With the old inverted ratioBonus = mainAmp / broAmp, the 124 Hz brother peak matched
+        // pure noise 23 Hz above it, saturated ratioBonus=6.0, and hijacked the true 102 Hz peak!
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.032
+        val halOffset = 731.4
+        val c = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val expectedDirectHz = (ChirpBand.WIDE.bandwidthHz * trueD) / (proc.durationSec * c)
+
+        var seed = 0xCAFEBABEL
+        fun nextNoise(): Double {
+            seed = seed * 6364136223846793005L + 1442695040888963407L
+            return (((seed ushr 33).toDouble() / (1L shl 31).toDouble()) - 0.5) * 0.015
+        }
+
+        val tauNear = (nearD / c) * fs
+        val tauFar = ((nearD + trueD) / c) * fs
+        val leakSig = periodicFractionalDelay(tx, halOffset)
+        val nearAir = periodicFractionalDelay(tx, halOffset + tauNear)
+        val farAir = periodicFractionalDelay(tx, halOffset + tauFar)
+
+        var lastRes: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(16) {
+            // Strong structure-borne leakage on near mic (0.45 / 0.70 = 64% brother-to-main ratio)
+            val near = combineWeighted(0.70 to nearAir, 0.45 to leakSig)
+            val far = combineWeighted(0.35 to farAir, 0.10 to leakSig)
+            for (i in near.indices) {
+                near[i] += nextNoise()
+                far[i] += nextNoise()
+            }
+            lastRes = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150)
+        }
+        val r = lastRes!!
+        assertTrue("Expected WIDE lock, SNR=${r.snrDb}", r.isLocked)
+        assertTrue(
+            "Beat frequency must NEVER jump to ~124 Hz brother peak, got ${r.smoothedBeatFreqHz}",
+            r.smoothedBeatFreqHz < 108.0
+        )
+        assertEquals(
+            "Beat frequency must stay on direct ~102.2 Hz peak (allowing slight Hann mainlobe pull from 64% brother peak)",
+            expectedDirectHz,
+            r.smoothedBeatFreqHz,
+            2.2
+        )
+        val calD = proc.calibratePathLengthM(r.smoothedBeatFreqHz, refTempC = 20.0)
+        assertEquals(trueD, calD, 0.004)
+
+        // Verify post-calibration absolute T_amb at 25.0 C stays accurate under the same strong brother peak
+        val c25 = CramerAcoustics.speedOfSoundMps(tempC = 25.0, rhFraction = 0.50)
+        val tauNear25 = (nearD / c25) * fs
+        val tauFar25 = ((nearD + trueD) / c25) * fs
+        val nearAir25 = periodicFractionalDelay(tx, halOffset + tauNear25)
+        val farAir25 = periodicFractionalDelay(tx, halOffset + tauFar25)
+        var res25: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(24) {
+            val near = combineWeighted(0.70 to nearAir25, 0.45 to leakSig)
+            val far = combineWeighted(0.35 to farAir25, 0.10 to leakSig)
+            for (i in near.indices) {
+                near[i] += nextNoise()
+                far[i] += nextNoise()
+            }
+            res25 = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150, calibratedPathLengthM = calD)
+        }
+        assertTrue(res25!!.isLocked)
+        assertEquals("WIDE absolute T_amb at 25 C with strong brother peak", 25.0, res25!!.absoluteTempC, 0.8)
+    }
+
+    @Test
+    fun fmcwWide_brotherPeakMapRejectsStrongerCloseRoomReflection() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.032
+        val echoExtraD = 0.062 // room reflection at +6.2 cm -> beat ~144 Hz (inside search window!)
+        val c = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val expectedDirectHz = (ChirpBand.WIDE.bandwidthHz * trueD) / (proc.durationSec * c)
+
+        val tauNear = (nearD / c) * fs
+        val tauFar = ((nearD + trueD) / c) * fs
+        val tauEcho = ((nearD + trueD + echoExtraD) / c) * fs
+        val leakSig = periodicFractionalDelay(tx, 612.0)
+        val nearAir = periodicFractionalDelay(tx, 612.0 + tauNear)
+        val farAir = periodicFractionalDelay(tx, 612.0 + tauFar)
+        val farEcho = periodicFractionalDelay(tx, 612.0 + tauEcho)
+
+        var lastRes: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(14) {
+            // Far mic receives a 25% STRONGER reflection than the direct path
+            val near = combineWeighted(0.70 to nearAir, 0.28 to leakSig)
+            val far = combineWeighted(0.32 to farAir, 0.40 to farEcho, 0.08 to leakSig)
+            lastRes = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150)
+        }
+        val r = lastRes!!
+        assertTrue(r.isLocked)
+        assertEquals(
+            "MAP selector must lock onto direct path (~102 Hz) over stronger ~144 Hz room reflection",
+            expectedDirectHz,
+            r.smoothedBeatFreqHz,
+            2.0
+        )
+    }
+
+    @Test
+    fun fmcwWide_leftIsFarPhaseTrackingCancelsFractionalSyncJitter() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+        val tx = proc.txWaveform
+        val trueD = 0.145
+        val nearD = 0.030
+        val jitterOffsets = doubleArrayOf(842.0, 842.38, 841.61, 842.47, 841.55, 842.19)
+
+        fun synthLeftIsFar(tempC: Double, halOffset: Double): Pair<DoubleArray, DoubleArray> {
+            val c = CramerAcoustics.speedOfSoundMps(tempC = tempC, rhFraction = 0.50)
+            val tauNear = (nearD / c) * fs
+            val tauFar = ((nearD + trueD) / c) * fs
+            val nearAir = periodicFractionalDelay(tx, halOffset + tauNear)
+            val farAir = periodicFractionalDelay(tx, halOffset + tauFar)
+            val leak = periodicFractionalDelay(tx, halOffset)
+            // Left is FAR, Right is NEAR
+            return combineWeighted(0.35 to farAir, 0.10 to leak) to combineWeighted(0.70 to nearAir, 0.14 to leak)
+        }
+
+        // Prime & calibrate at 20.0 C under subsample HAL jitter
+        var r20: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(10) { idx ->
+            val (l, r) = synthLeftIsFar(20.0, jitterOffsets[idx % jitterOffsets.size])
+            r20 = proc.pushStereoBlock(l, r, nominalPathLengthM = 0.145)
+        }
+        assertTrue(r20!!.isLocked)
+        assertFalse("Expected leftIsFar -> rightIsFar=false", r20!!.rightIsFar)
+        val calD = proc.calibratePathLengthM(r20!!.smoothedBeatFreqHz, refTempC = 20.0)
+        assertEquals(trueD, calD, 0.002)
+
+        val gen = proc.zeroBaseline(5)
+        assertEquals(5, gen)
+        run {
+            val (l, r) = synthLeftIsFar(20.0, 842.25)
+            val z = proc.pushStereoBlock(l, r, nominalPathLengthM = 0.145, calibratedPathLengthM = calD)
+            assertEquals(5, z.zeroGen)
+        }
+
+        // Step to 24.0 C (+4.0 K) with varying fractional offsets every frame
+        var r24: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(16) { idx ->
+            val (l, r) = synthLeftIsFar(24.0, jitterOffsets[idx % jitterOffsets.size])
+            r24 = proc.pushStereoBlock(l, r, nominalPathLengthM = 0.145, calibratedPathLengthM = calD)
+        }
+        val phaseDeltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
+            deltaPhiRad = r24!!.deltaPhaseFromZeroRad,
+            pathLengthM = calD,
+            freqHz = ChirpBand.WIDE.centerFreqHz,
+            refTempC = 20.0
+        )
+        assertEquals("leftIsFar phase tracking must recover +4.0 K under subsample jitter", +4.0, phaseDeltaT, 0.35)
+    }
+
+    @Test
+    fun fmcwSilent_dcNotchCancelsHeavyStructureBorneLeakage() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.030
+        val c = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val expectedBeatHz = (ChirpBand.SILENT.bandwidthHz * trueD) / (proc.durationSec * c)
+        val tauNear = (nearD / c) * fs
+        val tauFar = ((nearD + trueD) / c) * fs
+        val leak = periodicFractionalDelay(tx, 910.4)
+        val nearAir = periodicFractionalDelay(tx, 910.4 + tauNear)
+        val farAir = periodicFractionalDelay(tx, 910.4 + tauFar)
+
+        var lastRes: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(12) {
+            // 0 Hz cross-term nearLeak*farLeak (0.45*0.75 = 0.3375) is 2x stronger than nearAir*farAir (0.175);
+            // DC notch cancels the 0 Hz skirt so peak stays on air-borne beat (~33-36 Hz) instead of fSearchMin (~17 Hz)
+            val near = combineWeighted(0.70 to nearAir, 0.45 to leak)
+            val far = combineWeighted(0.25 to farAir, 0.75 to leak)
+            lastRes = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150)
+        }
+        val r = lastRes!!
+        assertTrue("Expected SILENT lock under heavy 0 Hz chassis leakage, SNR=${r.snrDb}", r.isLocked)
+        assertTrue("Local-max polarity voting must preserve rightIsFar=true despite strong -f_near skirt", r.rightIsFar)
+        assertTrue(
+            "DC notch must prevent 0 Hz leakage skirt from pulling peak down to fSearchMin (~17 Hz), got ${r.smoothedBeatFreqHz}",
+            r.smoothedBeatFreqHz > 28.0
+        )
+        assertEquals(expectedBeatHz, r.smoothedBeatFreqHz, 4.0)
+    }
+
+    @Test
+    fun fmcwWide_brotherPeakMapRejectsEarlyArtifactBelowMainPeak() {
+        // An early cross-term at ~80 Hz (22 Hz BELOW the ~102 Hz direct peak, e.g. from a near-mic
+        // echo mixing with farAir) must NOT claim the stronger 102 Hz direct peak as its "brother"!
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.032
+        val c = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val expectedDirectHz = (ChirpBand.WIDE.bandwidthHz * trueD) / (proc.durationSec * c)
+
+        val tauNear = (nearD / c) * fs
+        val tauNearEcho = ((nearD + 0.032) / c) * fs // +3.2 cm reflection hitting near mic -> beats at ~80 Hz with farAir
+        val tauFar = ((nearD + trueD) / c) * fs
+        val leak = periodicFractionalDelay(tx, 520.0)
+        val nearAir = periodicFractionalDelay(tx, 520.0 + tauNear)
+        val nearEcho = periodicFractionalDelay(tx, 520.0 + tauNearEcho)
+        val farAir = periodicFractionalDelay(tx, 520.0 + tauFar)
+
+        var lastRes: FmcwChirpProcessor.FmcwFrameResult? = null
+        repeat(14) {
+            val near = combineWeighted(0.70 to nearAir, 0.45 to nearEcho, 0.22 to leak)
+            val far = combineWeighted(0.35 to farAir, 0.08 to leak)
+            lastRes = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150)
+        }
+        val r = lastRes!!
+        assertTrue(r.isLocked)
+        assertEquals(
+            "Early ~80 Hz artifact must not hijack the ~102 Hz direct path",
+            expectedDirectHz,
+            r.smoothedBeatFreqHz,
+            2.0
+        )
+    }
 }

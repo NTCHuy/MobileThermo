@@ -51,7 +51,7 @@ class PhoneCatalogRepository(private val context: Context) {
     fun isCacheFresh(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!hasCachedRemoteCatalog()) return false
         val lastSync = metaPrefs.getLong(KEY_LAST_SYNC_MS, 0L)
-        return lastSync > 0L && (nowMs - lastSync) < SYNC_TTL_MS
+        return lastSync > 0L && nowMs >= lastSync && (nowMs - lastSync) < SYNC_TTL_MS
     }
 
     suspend fun loadCachedCatalog(): List<DeviceHardwareProfile> = withContext(Dispatchers.IO) {

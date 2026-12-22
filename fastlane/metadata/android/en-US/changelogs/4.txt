@@ -1,0 +1,5 @@
+v1.0.3 release:
+- Fixed inverted brother-peak MAP ratio scoring in WIDE 20 kHz FMCW mode (preventing ~22 Hz / ~124 Hz brother-peak & noise-floor hijacks)
+- Upgraded FMCW chirp sync to a carrier-free analytic envelope, fixed leftIsFar fractional sync-jitter phase sign, added a zero-phase-bias Hann DC notch, and switched polarity voting to local maxima
+- Isolated calibrated d_STMDD per chirp band (SILENT vs WIDE) with 20%-trimmed-mean 12 s reference calibration and monotonic zero-baseline handoff across band switches
+- Eliminated audio shutdown race/deadlock, plugged-in FULL battery equilibrium false-lock, IMU calm-dwell deadband leak, and NaN propagation edge cases
