@@ -34,6 +34,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     data class ThermalReading(
         val batteryTempC: Double = Double.NaN,
         val rcAmbientEstimateC: Double = Double.NaN,
+        val rawRcAmbientEstimateC: Double = Double.NaN,
         val rcVarianceC2: Double = 9.0,
         val selfHeatPowerW: Double = Double.NaN,
         val batteryCurrentMa: Double = 0.0,
@@ -76,6 +77,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     private var cachedLightThreshold: Float = 0.85f
     private var headroomThresholdsLoaded: Boolean = false
     @Volatile private var maxBrightnessScale: Double = detectSystemMaxBrightness()
+    @Volatile private var ambientBiasOffsetC: Double = 0.0
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -113,6 +115,14 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             estimator.configureThermalParameters(rThKPerW, tauSec)
             lastSampleElapsedMs = 0L
         }
+    }
+
+    fun setAmbientBiasOffset(offsetC: Double) {
+        ambientBiasOffsetC = if (offsetC.isFinite()) offsetC.coerceIn(-8.0, 8.0) else 0.0
+    }
+
+    fun clearAmbientBiasOffset() {
+        ambientBiasOffsetC = 0.0
     }
 
     fun stop() {
@@ -214,9 +224,12 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                 )
             }
 
+            val rawRcAmb = estimator.tAmbEstC
+            val debiasedRcAmb = if (rawRcAmb.isFinite()) rawRcAmb - ambientBiasOffsetC else Double.NaN
             val r = ThermalReading(
                 batteryTempC = snap.tempC,
-                rcAmbientEstimateC = estimator.tAmbEstC,
+                rcAmbientEstimateC = debiasedRcAmb,
+                rawRcAmbientEstimateC = rawRcAmb,
                 rcVarianceC2 = estimator.varianceAmbC2,
                 selfHeatPowerW = if (snap.tempC.isFinite()) pSelfW else Double.NaN,
                 batteryCurrentMa = currentMa,
@@ -237,7 +250,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     private fun parseBatteryIntent(intent: Intent) {
         val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
         val prev = batterySnapshot
-        val tempC = if (rawTemp != Int.MIN_VALUE) rawTemp / 10.0 else prev.tempC
+        val tempC = if (rawTemp in -300..850) rawTemp / 10.0 else prev.tempC
         val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, prev.voltageMv)
         val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)

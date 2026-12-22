@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
                     onStartCalibration = viewModel::startCalibration,
                     onCancelCalibration = viewModel::cancelCalibration,
                     onClearCalibration = viewModel::clearCalibration,
+                    onApplyReferenceTemp = viewModel::applyReferenceTemperature,
                     onSelectDeviceProfile = viewModel::selectDeviceProfile,
                     onSyncCatalog = { viewModel.syncCatalogFromGitHub(silent = false) },
                     onExportCsv = {

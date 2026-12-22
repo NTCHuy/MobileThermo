@@ -31,13 +31,13 @@
 | **Offline-First & Zero Telemetry** | Ships with a compact built-in list of popular phones (auto-matching your device via `Build.MODEL`, defaulting to **Redmi Note 13**) so it works out of the box offline. Uses `INTERNET` solely to fetch `hardware/phone_profiles.json` (4,937 Android phone geometry/material presets derived from GSMArena specs) from GitHub over HTTPS with 24 h TTL & ETag caching — zero analytics, zero cloud upload, and audio stays strictly transient in RAM. | 
 | **Zero Fake Data** | Displays `--` whenever a sensor is unavailable and reports explicit hardware states (`HP LOCK`, `NO MIC`, `MUTED`, `SETTLE`, `SWEEP`, `ERR`, `OFF`). No hardcoded fallbacks or synthetic telemetry. | 
 | **Universal Android Support** | Supports `minSdk 24` (Android 7.0) through `targetSdk 35` (Android 15) (pure Kotlin/Compose), with automatic bonuses when hardware `TYPE_AMBIENT_TEMPERATURE`, `TYPE_RELATIVE_HUMIDITY`, or `TYPE_PRESSURE` sensors are present. | 
-| **Acoustic Safety Interlocks** | Emits low-amplitude ($\le -20\text{ dBFS}$) near-ultrasonic carriers (`14.0–20.5 kHz`), auto-mutes via `AudioDeviceCallback` when wired/USB/Bluetooth headphones or hearing aids connect, and hard-stops TX/RX in `onStop()`. | 
+| **Acoustic Safety Interlocks** | Emits volume-normalized, low-SPL ($\le -17\text{ to }-31\text{ dBFS}$) near-ultrasonic carriers (`14.0–20.5 kHz`), prefers dual-mic differential capture (`CHANNEL_IN_STEREO`) with automatic mono fallback, auto-mutes via `AudioDeviceCallback` when wired/USB/Bluetooth headphones or hearing aids connect, and hard-stops TX/RX in `onStop()`. | 
 
 ## System Architecture
 
 ```mermaid
 flowchart LR
-    A["Acoustic CW Engine<br/>14.0–20.5 kHz I/Q Lock-In<br/>Cramer (1993) + CIPM-81/91"] --> F
+    A["Acoustic CW Engine<br/>14.0–20.5 kHz Dual-Mic I/Q<br/>Cramer (1993) + CIPM-81/91"] --> F
     B["IMU Motion Gate<br/>25-Sample Linear Accel Var<br/>+ Gyro + 450 ms Calm Dwell"] --> F
     C["Thermal-RC Kalman Filter<br/>Battery T_b, I, V, Brightness<br/>ADPF Headroom (API 30+/35)"] --> F
     F["Complementary Sensor Fusion<br/>ΔT, T_amb, Confidence & U_95"] --> U["Minimalist Obsidian HUD<br/>Jetpack Compose + Dual-Trace<br/>Canvas Oscilloscope + CSV"]
@@ -53,8 +53,8 @@ flowchart LR
 
 | Path | Role | 
 | ----- | ----- | 
-| [app/src/main/java/com/mobilethermo/physics/](app/src/main/java/com/mobilethermo/physics/) | Pure-Kotlin Cramer (1993) moist-air acoustics, Hann-windowed lock-in DSP, Joseph-form Thermal-RC Kalman filter, tapered drift calibrator, and hardware catalog | 
-| [app/src/main/java/com/mobilethermo/engine/](app/src/main/java/com/mobilethermo/engine/) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` interferometer (`LEFT_ONLY` stereo routing), battery/ADPF thermal engine, IMU motion gate, and ETag-cached GitHub catalog sync | 
+| [app/src/main/java/com/mobilethermo/physics/](app/src/main/java/com/mobilethermo/physics/) | Pure-Kotlin Cramer (1993) moist-air acoustics with exact nonlinear inversion, dual-mic differential & single-mic Hann-windowed lock-in DSP, stepped-frequency sweep analyzer, incoherent wind detector, Joseph-form Thermal-RC Kalman filter, tapered drift calibrator, and hardware catalog | 
+| [app/src/main/java/com/mobilethermo/engine/](app/src/main/java/com/mobilethermo/engine/) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` interferometer (`CHANNEL_IN_STEREO` dual-mic with mono fallback, `LEFT_ONLY` speaker routing, volume-adaptive low-SPL TX), battery/ADPF thermal engine, IMU motion gate, and ETag-cached GitHub catalog sync | 
 | [app/src/main/java/com/mobilethermo/ui/](app/src/main/java/com/mobilethermo/ui/) | Minimalist obsidian Jetpack Compose telemetry dashboard and dual-trace `Canvas` oscilloscope | 
 | [app/src/test/java/com/mobilethermo/](app/src/test/java/com/mobilethermo/) | Deterministic JVM JUnit4 & Robolectric verification suite (physics, RK4 thermal plant, drift calibrator, catalog matching, and zero-sensor UI checks) | 
 | [paper/](paper/) | Typeset 3-page scientific paper ([MobileThermo_Paper.pdf](paper/MobileThermo_Paper.pdf) & [MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)) | 
@@ -188,21 +188,21 @@ Self-heating power $`P_{\mathrm{self}}`$ combines continuous display/SoC baselin
 
 #### 3. System Architecture & Motion Gating
 
-* **Audio Pipeline:** Probes `UNPROCESSED` audio input support (falling back to `VOICE_RECOGNITION`), supports 48/44.1 kHz sample-rate fallback, routes `LEFT_ONLY` stereo output on dual-speaker devices, performs an 11-bin (3.3 s, 200 ms settle + 100 ms probe per bin) carrier sweep to avoid multipath nulls, manages `AudioFocus`, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` (when not rotating) for Android 14/15 background-microphone compliance.
+* **Audio Pipeline:** Probes `UNPROCESSED` → `CAMCORDER` → `VOICE_RECOGNITION` with `CHANNEL_IN_STEREO` dual-mic differential capture ($\arg(Z_{\text{far}} Z_{\text{near}}^*)$, cancelling TX–RX clock skew, buffer underruns, and speaker phase drift) and runtime stereo-separation fallback to `MONO`. Supports 48/44.1 kHz sample-rate fallback, routes `LEFT_ONLY` stereo output on dual-speaker devices, scales digital TX amplitude inversely with `STREAM_MUSIC` volume to limit room multipath and diaphragm excursion, performs an 11-bin (3.3 s, 200 ms settle + 100 ms probe per bin) stepped-frequency carrier sweep with 2-pass robust group-delay far/near mic orientation and multipath-aware bin selection, detects incoherent low-frequency wind buffeting, manages `AudioFocus`, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` (when not rotating) for Android 14/15 background-microphone compliance.
 
 * **Motion Gating & Relock Continuity:** Computes rolling 25-sample linear acceleration variance ($`\sigma_a^2`$) and gyroscope norm ($`\|\boldsymbol{\omega}\|`$). Moving ($`\sigma_a^2 > 0.08`$ or $`\|\boldsymbol{\omega}\| > 0.28\text{ rad/s}`$) closes the acoustic gate immediately; reopening requires 450 ms of continuous calm ($`\sigma_a^2 < 0.025`$ and $`\|\boldsymbol{\omega}\| < 0.12`$). On relock, the fusion filter re-anchors with zero step discontinuity and smoothly blends measurement variance.
 
 * **Honest Uncertainty:** Expanded uncertainty is computed as
 
 ```math
-U_{95} = 1.96\sqrt{P_{\mathrm{amb}} + \sigma_{\mathrm{chg}}^2 + \sigma_{\mathrm{hand}}^2 + \sigma_{\mathrm{cal}}^2}
+U_{95} = 1.96\sqrt{P_{\mathrm{amb}} + \sigma_{\mathrm{chg}}^2 + \sigma_{\mathrm{hand}}^2 + \sigma_{\mathrm{wind}}^2 + \sigma_{\mathrm{cal}}^2}
 ```
 
-where $`\sigma_{\mathrm{chg}} = 0.90\text{ K}`$ when charging, $`\sigma_{\mathrm{hand}} = 0.85\text{ K}`$ when hand-held ($`0.60\text{ K}`$ in motion), and $`\sigma_{\mathrm{cal}} = 0.015\text{ K/min}`$ (capped at $`0.80\text{ K}`$) tracks uncalibrated acoustic drift.
+where $`\sigma_{\mathrm{chg}} = 0.90\text{ K}`$ when charging, $`\sigma_{\mathrm{hand}} = 0.85\text{ K}`$ when hand-held ($`0.60\text{ K}`$ in motion), $`\sigma_{\mathrm{wind}} = 1.20\text{ K}`$ during incoherent dual-mic wind buffeting, and $`\sigma_{\mathrm{cal}} = 0.015\text{ K/min}`$ (capped at $`0.80\text{ K}`$; reduced to $`0.006\text{ K/min}`$, capped at $`0.35\text{ K}`$, in dual-mic differential mode) tracks uncalibrated acoustic drift.
 
 #### 4. Analytical Error Budget & Verification
 
-Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $`\Delta T`$ error budget ($`L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}`$). Software correctness is verified via 36 deterministic JVM & Robolectric JUnit tests: exact Cramer sound-speed/humidity checks, Hann-windowed lock-in recovery of $`+1.0\text{ K}`$, $`-2.5\text{ K}`$, and $`0\text{ K}`$ shifts, $`\pm\pi`$ unwrapping, a $`10.08\times 10^6`$-sample wrapped-phase precision test, OEM $`\mu\text{A}/\text{mA}`$ battery current edge cases (including $`5{,}000\,\mu\text{A}`$ idle), continuous-time 4th-order Runge-Kutta (RK4) thermal plant convergence, drift calibration, device catalog matching, and acoustic unlock/relock continuity.
+Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $`\Delta T`$ error budget ($`L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}`$). Software correctness is verified via 44 deterministic JVM & Robolectric JUnit tests: exact Cramer sound-speed/humidity and nonlinear inversion checks, Hann-windowed single-mic and dual-mic differential lock-in recovery (including TX phase-jump cancellation, mono-duplicated HAL detection, incoherent wind discrimination, and 2-pass stepped-frequency group-delay orientation), $`\pm\pi`$ unwrapping, a $`10.08\times 10^6`$-sample wrapped-phase precision test, OEM $`\mu\text{A}/\text{mA}`$ battery current edge cases (including $`5{,}000\,\mu\text{A}`$ idle), continuous-time 4th-order Runge-Kutta (RK4) thermal plant convergence, tapered drift calibration, automatic Thermal-RC ambient seeding and 1-point reference anchoring, standby-by-default behavior, device catalog matching, and acoustic unlock/relock continuity.
 
 **Table II — Analytical Indoor** $1\sigma$ **Error Budget for** $\Delta T$ **(**$L = 14\text{ cm}$**,** $f_0 = 18\text{ kHz}$**,** $S_\phi = 0.0784\text{ rad/K}$**):**
 
@@ -237,7 +237,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 
 8. <a id="ref-8"></a>C. Cai, Z. Chen, H. Pu, L. Ye, M. Hu, and J. Luo, *"AcuTe: Acoustic thermometer empowered by a single smartphone,"* in Proc. ACM SenSys, 2020, pp. 28–41. [doi:10.1145/3384419.3430714](https://doi.org/10.1145/3384419.3430714)
 
-9. <a id="ref-9"></a>C. Cai, H. Pu, M. Hu, R. Zheng, and J. Luo, *"Acoustic thermometer empowered by a single smartphone,"* IEEE Trans. Mobile Comput., vol. 22, no. 2, pp. 661–673, 2023. [doi:10.1109/TMC.2021.3096792](https://doi.org/10.1109/TMC.2021.3096792)
+9. <a id="ref-9"></a>C. Cai, H. Pu, L. Ye, H. Jiang, and J. Luo, *"Active acoustic sensing for 'hearing' temperature under acoustic interference,"* IEEE Trans. Mobile Comput., vol. 22, no. 2, pp. 661–673, 2023. [doi:10.1109/TMC.2021.3096792](https://doi.org/10.1109/TMC.2021.3096792)
 
 </details>
 

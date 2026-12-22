@@ -17,10 +17,11 @@ abstract: >-
   (API 24-35) that detects surrounding ambient temperature changes (delta-T)
   on commodity smartphones using only built-in components: loudspeaker,
   microphone, battery thermistor, power-management telemetry, and IMU.
-  It fuses continuous-wave near-ultrasonic acoustic phase interferometry
-  (14.0-20.5 kHz, Cramer 1993 moist-air sound speed + Davis 1992 CIPM-81/91
-  vapor model) with a Joseph-form zero-order-hold two-state Thermal-RC
-  Kalman filter and an IMU calm-dwell motion gate.
+  It fuses dual-mic differential and single-mic continuous-wave near-ultrasonic
+  acoustic phase interferometry (14.0-20.5 kHz, exact nonlinear Cramer 1993
+  moist-air sound speed + Davis 1992 CIPM-81/91 vapor model) with a Joseph-form
+  zero-order-hold two-state Thermal-RC Kalman filter, an IMU calm-dwell motion
+  gate, and incoherent dual-mic wind gating.
 keywords:
   - acoustic thermometry
   - ultrasonic phase interferometry

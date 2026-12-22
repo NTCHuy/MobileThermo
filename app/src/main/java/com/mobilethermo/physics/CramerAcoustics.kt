@@ -9,7 +9,10 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Exact moist-air acoustic speed and phase-interferometry physics per:
@@ -101,6 +104,26 @@ object CramerAcoustics {
      * Exact partial derivative (dc/dT) at fixed water-vapor mole fraction x_w (constant mixing ratio).
      * At 20 C, 50% RH, 101325 Pa, 420 ppm CO2: 0.585803 m/(s*K).
      */
+    fun dcDtAtFixedXw(
+        tempC: Double,
+        xw: Double,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        val t = tempC.coerceIn(-20.0, 60.0)
+        val p = pressurePa.coerceIn(60_000.0, 110_000.0)
+        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
+        val xwSafe = xw.coerceIn(0.0, 0.25)
+        return A1 + 2.0 * A2 * t +
+            (A4 + 2.0 * A5 * t) * xwSafe +
+            (A7 + 2.0 * A8 * t) * p +
+            (A10 + 2.0 * A11 * t) * xc
+    }
+
+    /**
+     * Exact partial derivative (dc/dT) at fixed water-vapor mole fraction x_w (constant mixing ratio).
+     * At 20 C, 50% RH, 101325 Pa, 420 ppm CO2: 0.585803 m/(s*K).
+     */
     fun dcDtConstantComposition(
         tempC: Double,
         rhFraction: Double = DEFAULT_RH_FRACTION,
@@ -109,12 +132,55 @@ object CramerAcoustics {
     ): Double {
         val t = tempC.coerceIn(-20.0, 60.0)
         val p = pressurePa.coerceIn(60_000.0, 110_000.0)
-        val xc = co2MoleFraction.coerceIn(0.0, 0.01)
         val xw = waterVaporMoleFraction(t, rhFraction, p)
-        return A1 + 2.0 * A2 * t +
-            (A4 + 2.0 * A5 * t) * xw +
-            (A7 + 2.0 * A8 * t) * p +
-            (A10 + 2.0 * A11 * t) * xc
+        return dcDtAtFixedXw(t, xw, p, co2MoleFraction)
+    }
+
+    /**
+     * Invert Cramer (1993) at fixed water-vapor mole fraction x_w via Newton-Raphson (exact to <1e-7 K).
+     */
+    fun tempFromSpeedOfSoundAtFixedXwC(
+        targetSpeedMps: Double,
+        xw: Double,
+        initialGuessC: Double = DEFAULT_REF_TEMP_C,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        if (!targetSpeedMps.isFinite()) return Double.NaN
+        var t = initialGuessC.coerceIn(-20.0, 60.0)
+        for (iter in 0 until 4) {
+            val c = speedOfSoundAtFixedXwMps(t, xw, pressurePa, co2MoleFraction)
+            val dcdt = dcDtAtFixedXw(t, xw, pressurePa, co2MoleFraction)
+            if (abs(dcdt) < 1e-9) break
+            val step = (targetSpeedMps - c) / dcdt
+            t = (t + step).coerceIn(-20.0, 60.0)
+            if (abs(step) < 1e-7) break
+        }
+        return t
+    }
+
+    /**
+     * Invert Cramer (1993) speed of sound to absolute air temperature (degC) at given RH and pressure.
+     */
+    fun tempFromSpeedOfSoundC(
+        targetSpeedMps: Double,
+        rhFraction: Double = DEFAULT_RH_FRACTION,
+        pressurePa: Double = DEFAULT_PRESSURE_PA,
+        co2MoleFraction: Double = DEFAULT_CO2_MOLE_FRACTION
+    ): Double {
+        if (!targetSpeedMps.isFinite() || targetSpeedMps !in 280.0..420.0) return Double.NaN
+        var t = ((targetSpeedMps - A0) / A1).coerceIn(-20.0, 60.0)
+        for (iter in 0 until 5) {
+            val c = speedOfSoundMps(t, rhFraction, pressurePa, co2MoleFraction)
+            val cPlus = speedOfSoundMps((t + 0.05).coerceAtMost(60.0), rhFraction, pressurePa, co2MoleFraction)
+            val cMinus = speedOfSoundMps((t - 0.05).coerceAtLeast(-20.0), rhFraction, pressurePa, co2MoleFraction)
+            val dcdt = (cPlus - cMinus) / (((t + 0.05).coerceAtMost(60.0)) - ((t - 0.05).coerceAtLeast(-20.0))).coerceAtLeast(1e-6)
+            if (abs(dcdt) < 1e-9) break
+            val step = (targetSpeedMps - c) / dcdt
+            t = (t + step).coerceIn(-20.0, 60.0)
+            if (abs(step) < 1e-6) break
+        }
+        return t
     }
 
     /**
@@ -146,7 +212,9 @@ object CramerAcoustics {
     }
 
     /**
-     * Convert unwrapped phase shift deltaPhi (rad) to relative temperature change deltaT (K).
+     * Convert unwrapped phase shift deltaPhi (rad) to relative temperature change deltaT (K)
+     * using exact nonlinear inversion of deltaPhi = 2*pi*f0*L*(1/c0 - 1/c(T0 + deltaT)) at
+     * constant air composition (fixed x_w), falling back to linearized S_phi only if out of bounds.
      */
     fun deltaTFromPhaseShiftRad(
         deltaPhiRad: Double,
@@ -156,7 +224,20 @@ object CramerAcoustics {
         rhFraction: Double = DEFAULT_RH_FRACTION,
         pressurePa: Double = DEFAULT_PRESSURE_PA
     ): Double {
-        if (!deltaPhiRad.isFinite()) return 0.0
+        if (!deltaPhiRad.isFinite() || pathLengthM <= 1e-6 || freqHz <= 1.0) return 0.0
+        val xw = waterVaporMoleFraction(refTempC, rhFraction, pressurePa)
+        val c0 = speedOfSoundAtFixedXwMps(refTempC, xw, pressurePa)
+        val denom = 2.0 * PI * freqHz * pathLengthM
+        val invC1 = (1.0 / c0) - (deltaPhiRad / denom)
+        if (invC1 > 1.0 / 420.0 && invC1 < 1.0 / 280.0) {
+            val c1 = 1.0 / invC1
+            val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
+            val guess = if (s > 1e-12) refTempC + deltaPhiRad / s else refTempC
+            val t1 = tempFromSpeedOfSoundAtFixedXwC(c1, xw, guess, pressurePa)
+            if (t1.isFinite() && t1 > -19.99 && t1 < 59.99) {
+                return t1 - refTempC
+            }
+        }
         val s = phaseSensitivityRadPerK(pathLengthM, freqHz, refTempC, rhFraction, pressurePa)
         return if (s > 1e-12) deltaPhiRad / s else 0.0
     }
@@ -188,10 +269,228 @@ object CramerAcoustics {
 }
 
 /**
+ * Pure-Kotlin probe record for one frequency bin during a dual-mic stepped-frequency carrier sweep.
+ */
+data class StereoBinProbe(
+    val freqHz: Double,
+    val leftI: Double,
+    val leftQ: Double,
+    val rightI: Double,
+    val rightQ: Double,
+    val snrLeftDb: Double,
+    val snrRightDb: Double,
+    val effSnrDb: Double,
+    val stereoSeparated: Boolean
+) {
+    val leftMag: Double get() = hypot(leftI, leftQ)
+    val rightMag: Double get() = hypot(rightI, rightQ)
+    /** Cross-channel phasor C = Z_L * Z_R*. */
+    val crossReal: Double get() = leftI * rightI + leftQ * rightQ
+    val crossImag: Double get() = leftQ * rightI - leftI * rightQ
+}
+
+/**
+ * Result of analyzing a multi-frequency dual-mic carrier sweep.
+ *
+ * Uses stepped-frequency cross-channel group delay (d(arg(Z_L * Z_R*))/df = -2*pi*(d_L - d_R)/c)
+ * to unambiguously identify which mic is FAR vs NEAR (independent of OEM L/R wiring and TX phase),
+ * detect mono-duplicated stereo HALs, estimate effective acoustic path difference, and select the
+ * carrier bin least corrupted by multipath/structure-borne nulls.
+ */
+data class StereoSweepSummary(
+    val stereoConfirmed: Boolean,
+    val invertDifferential: Boolean,
+    val bestFreqHz: Double,
+    val bestSnrDb: Double,
+    val groupDelaySec: Double,
+    val estimatedPathLengthM: Double,
+    val groupDelayCoherence: Double
+)
+
+object StereoSweepAnalyzer {
+
+    fun analyze(
+        bins: List<StereoBinProbe>,
+        soundSpeedMps: Double = 343.985,
+        minSnrDb: Double = 14.0
+    ): StereoSweepSummary {
+        if (bins.isEmpty()) {
+            return StereoSweepSummary(
+                stereoConfirmed = false,
+                invertDifferential = false,
+                bestFreqHz = 18_000.0,
+                bestSnrDb = -100.0,
+                groupDelaySec = Double.NaN,
+                estimatedPathLengthM = Double.NaN,
+                groupDelayCoherence = 0.0
+            )
+        }
+
+        val sorted = bins.sortedBy { it.freqHz }
+        val lockedBins = sorted.filter { it.effSnrDb.isFinite() && it.effSnrDb >= minSnrDb }
+        val separatedCount = lockedBins.count { it.stereoSeparated }
+        val stereoConfirmed = lockedBins.isNotEmpty() && (separatedCount * 2 >= lockedBins.size)
+
+        // 1. Stepped-frequency group-delay estimation on contiguous uniform ~500 Hz pairs (e.g. 17.0..20.5 kHz)
+        var sumCos = 0.0
+        var sumSin = 0.0
+        var sumW = 0.0
+        var validPairs = 0
+        var avgDf = 0.0
+
+        val pairSteps = HashMap<Int, Double>()
+        for (i in 0 until sorted.size - 1) {
+            val b0 = sorted[i]
+            val b1 = sorted[i + 1]
+            val df = b1.freqHz - b0.freqHz
+            if (df !in 400.0..600.0) continue
+            if (!b0.stereoSeparated || !b1.stereoSeparated) continue
+            if (b0.effSnrDb < minSnrDb || b1.effSnrDb < minSnrDb) continue
+
+            // U_k = C(f_{k+1}) * C(f_k)*
+            val c0r = b0.crossReal
+            val c0i = b0.crossImag
+            val c1r = b1.crossReal
+            val c1i = b1.crossImag
+            val ur = c1r * c0r + c1i * c0i
+            val ui = c1i * c0r - c1r * c0i
+            val uMag = hypot(ur, ui)
+            if (uMag <= 1e-18) continue
+
+            val stepAngle = atan2(ui, ur)
+            pairSteps[i] = stepAngle
+            val w = minOf(b0.effSnrDb, b1.effSnrDb).coerceIn(1.0, 45.0)
+            sumCos += w * (ur / uMag)
+            sumSin += w * (ui / uMag)
+            sumW += w
+            avgDf += df
+            validPairs++
+        }
+
+        val initialCoherence = if (sumW > 1e-9) (hypot(sumCos, sumSin) / sumW).coerceIn(0.0, 1.0) else 0.0
+        val initialMeanStep = if (sumW > 1e-9) atan2(sumSin, sumCos) else 0.0
+
+        // Pass 2: Robust inlier refinement so 1-2 multipath-corrupted bins (which perturb two
+        // adjacent pairs each) cannot collapse coherence or bias the direct air-borne group delay.
+        var inCos = 0.0
+        var inSin = 0.0
+        var inW = 0.0
+        var inlierPairs = 0
+        var inlierDfSum = 0.0
+        if (validPairs >= 3 && initialCoherence >= 0.35) {
+            for ((idx, stepAngle) in pairSteps) {
+                val res = abs(CramerAcoustics.wrapPhaseRad(stepAngle - initialMeanStep))
+                if (res <= 0.85) {
+                    val b0 = sorted[idx]
+                    val b1 = sorted[idx + 1]
+                    val w = minOf(b0.effSnrDb, b1.effSnrDb).coerceIn(1.0, 45.0)
+                    inCos += w * cos(stepAngle)
+                    inSin += w * sin(stepAngle)
+                    inW += w
+                    inlierDfSum += (b1.freqHz - b0.freqHz)
+                    inlierPairs++
+                }
+            }
+        }
+
+        val useInliers = inlierPairs >= 3 && (inlierPairs * 2 >= validPairs) && inW > 1e-9
+        val coherence = if (useInliers) {
+            (hypot(inCos, inSin) / inW).coerceIn(0.0, 1.0)
+        } else {
+            initialCoherence
+        }
+        val meanStepRad = if (useInliers) atan2(inSin, inCos) else initialMeanStep
+        val meanDf = when {
+            useInliers -> inlierDfSum / inlierPairs
+            validPairs > 0 -> avgDf / validPairs
+            else -> 500.0
+        }
+        val hasStrongGroupDelay = stereoConfirmed &&
+            (if (useInliers) inlierPairs else validPairs) >= 3 &&
+            coherence >= 0.65 &&
+            abs(meanStepRad) >= 0.15
+
+        // Sign convention: C(f) = Z_L * Z_R* ~ exp(-j * 2*pi*f*(d_L - d_R)/c)
+        // If L is FAR (d_L > d_R), step across +df is negative -> invertDifferential = false
+        // If R is FAR (d_R > d_L), step across +df is positive -> invertDifferential = true
+        val invertDifferential = if (hasStrongGroupDelay) {
+            meanStepRad > 0.0
+        } else {
+            // Fallback: far mic experiences higher spreading loss than near mic
+            val lMags = lockedBins.map { it.leftMag }.sorted()
+            val rMags = lockedBins.map { it.rightMag }.sorted()
+            if (lMags.isNotEmpty() && rMags.isNotEmpty()) {
+                val medL = lMags[lMags.size / 2]
+                val medR = rMags[rMags.size / 2]
+                medR < medL
+            } else {
+                false
+            }
+        }
+
+        val groupDelaySec = if (hasStrongGroupDelay) {
+            abs(meanStepRad) / (2.0 * PI * meanDf)
+        } else {
+            Double.NaN
+        }
+        val estimatedPathM = if (groupDelaySec.isFinite() && soundSpeedMps.isFinite()) {
+            groupDelaySec * soundSpeedMps
+        } else {
+            Double.NaN
+        }
+
+        // 2. Multipath-aware carrier selection: prefer high effective SNR whose local phase slope
+        // matches the coherent direct air-borne group delay rather than a structure/multipath anomaly.
+        var bestIdx = 0
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (i in sorted.indices) {
+            val b = sorted[i]
+            val baseSnr = if (stereoConfirmed) b.effSnrDb else max(b.snrLeftDb, b.snrRightDb)
+            var penalty = 0.0
+            if (hasStrongGroupDelay) {
+                var resSum = 0.0
+                var resCnt = 0
+                pairSteps[i - 1]?.let { s ->
+                    resSum += abs(CramerAcoustics.wrapPhaseRad(s - meanStepRad))
+                    resCnt++
+                }
+                pairSteps[i]?.let { s ->
+                    resSum += abs(CramerAcoustics.wrapPhaseRad(s - meanStepRad))
+                    resCnt++
+                }
+                if (resCnt > 0) {
+                    val avgRes = resSum / resCnt
+                    penalty = (avgRes * 8.0).coerceAtMost(12.0)
+                }
+            }
+            val score = baseSnr - penalty
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+
+        val chosen = sorted[bestIdx]
+        val chosenSnr = if (stereoConfirmed) chosen.effSnrDb else max(chosen.snrLeftDb, chosen.snrRightDb)
+        return StereoSweepSummary(
+            stereoConfirmed = stereoConfirmed,
+            invertDifferential = invertDifferential,
+            bestFreqHz = chosen.freqHz,
+            bestSnrDb = chosenSnr,
+            groupDelaySec = groupDelaySec,
+            estimatedPathLengthM = estimatedPathM,
+            groupDelayCoherence = coherence
+        )
+    }
+}
+
+/**
  * Pure-Kotlin coherent I/Q lock-in demodulator for ultrasonic CW interferometry.
+ * Supports both single-mic coherent mode and dual-mic differential stereo mode (Z_far * Z_near*),
+ * cancelling TX-RX clock skew, AudioTrack buffer slips, and speaker voice-coil phase drift.
  * Uses continuous wrapped Double phase accumulators (immune to long-run floating-point
- * precision loss over 10^8+ samples), a Hann window to suppress spectral leakage, and
- * lock-free AtomicBoolean zero-baseline handoff between UI and audio RX threads.
+ * precision loss over 10^8+ samples), a Hann window to suppress spectral leakage, incoherent
+ * low-frequency wind buffeting detection, and lock-free AtomicInteger zero-baseline handoff.
  */
 class LockInDemodulator(
     private val sampleRateHz: Int = 48_000,
@@ -208,11 +507,19 @@ class LockInDemodulator(
         val snrDb: Double,
         val isLocked: Boolean,
         val glitchRejected: Boolean = false,
-        val zeroGen: Int = 0
+        val zeroGen: Int = 0,
+        val isDifferential: Boolean = false,
+        val stereoSeparated: Boolean = false,
+        val windDetected: Boolean = false,
+        val windScore: Double = 0.0
     )
 
     companion object {
         private const val TWO_PI = 2.0 * PI
+        private const val WIND_SUBFRAMES = 32
+        private const val WIND_RMS_THRESHOLD = 0.025
+        private const val WIND_MAX_COHERENCE = 0.45
+        private const val STEREO_MIN_REL_DIFF = 0.03
     }
 
     var carrierFreqHz: Double = carrierHz
@@ -227,8 +534,12 @@ class LockInDemodulator(
     private var cachedWindowSize: Int = 0
     private var hannWindow: DoubleArray = DoubleArray(0)
 
-    // Pre-allocated PCM conversion work buffer (avoids per-block GC churn on audio RX thread)
+    // Pre-allocated PCM conversion & wind-detection work buffers (zero per-block GC churn on audio RX)
     private var pcmWorkBuf: DoubleArray = DoubleArray(0)
+    private var leftWorkBuf: DoubleArray = DoubleArray(0)
+    private var rightWorkBuf: DoubleArray = DoubleArray(0)
+    private val windSubMeanL = DoubleArray(WIND_SUBFRAMES)
+    private val windSubMeanR = DoubleArray(WIND_SUBFRAMES)
 
     private var hasLastPhase = false
     private var lastWrappedPhase = 0.0
@@ -294,8 +605,80 @@ class LockInDemodulator(
         return hannWindow
     }
 
+    private fun updateTracker(
+        rawI: Double,
+        rawQ: Double,
+        rawMag: Double,
+        snrDb: Double,
+        isDifferential: Boolean,
+        stereoSeparated: Boolean,
+        windDetected: Boolean,
+        windScore: Double
+    ): FrameResult {
+        val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
+
+        var glitchRejected = externalGlitchFlag.getAndSet(false)
+        val targetZeroGen = pendingZeroGen.get()
+        if (locked) {
+            val magJump = emaInit && emaMag > 1e-6 && (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
+            if (magJump) glitchRejected = true
+
+            if (!emaInit || glitchRejected) {
+                emaI = rawI
+                emaQ = rawQ
+                emaMag = if (!emaInit) rawMag else (emaMag + magAlpha * (rawMag - emaMag))
+                emaInit = true
+            } else {
+                emaI += iqAlpha * (rawI - emaI)
+                emaQ += iqAlpha * (rawQ - emaQ)
+                emaMag += magAlpha * (rawMag - emaMag)
+            }
+            val wrapped = atan2(emaQ, emaI)
+            if (!hasLastPhase) {
+                lastWrappedPhase = wrapped
+                unwrappedPhase = wrapped
+                hasLastPhase = true
+            } else {
+                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
+                if (glitchRejected || abs(rawDiff) > maxPhaseStepRad) {
+                    // Reject underrun/multipath phase discontinuity instead of baking in a permanent step
+                    glitchRejected = true
+                    lastWrappedPhase = wrapped
+                } else {
+                    unwrappedPhase += rawDiff
+                    lastWrappedPhase = wrapped
+                }
+            }
+            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
+                zeroBaselinePhase = unwrappedPhase
+                appliedZeroGen = targetZeroGen
+            }
+        } else {
+            if (appliedZeroGen != targetZeroGen) {
+                zeroBaselinePhase = Double.NaN
+                appliedZeroGen = targetZeroGen
+            }
+        }
+
+        val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
+        return FrameResult(
+            phaseRad = lastWrappedPhase,
+            unwrappedPhaseRad = unwrappedPhase,
+            deltaPhaseFromZeroRad = deltaZero,
+            magnitude = rawMag,
+            snrDb = snrDb,
+            isLocked = locked,
+            glitchRejected = glitchRejected,
+            zeroGen = appliedZeroGen,
+            isDifferential = isDifferential,
+            stereoSeparated = stereoSeparated,
+            windDetected = windDetected,
+            windScore = windScore
+        )
+    }
+
     /**
-     * Process a contiguous block of normalized PCM samples in [-1, 1].
+     * Process a contiguous mono block of normalized PCM samples in [-1, 1].
      * Returns demodulated phase, unwrapped phase, SNR, and lock status.
      */
     fun processBlock(samples: DoubleArray, length: Int = samples.size): FrameResult {
@@ -360,65 +743,292 @@ class LockInDemodulator(
             20.0 * (ln(rawMag / noiseFloor) / ln(10.0))
         }
 
-        val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
-
-        var glitchRejected = externalGlitchFlag.getAndSet(false)
-        val targetZeroGen = pendingZeroGen.get()
-        if (locked) {
-            val magJump = emaInit && emaMag > 1e-6 && (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
-            if (magJump) glitchRejected = true
-
-            if (!emaInit || glitchRejected) {
-                emaI = rawI
-                emaQ = rawQ
-                emaMag = if (!emaInit) rawMag else (emaMag + magAlpha * (rawMag - emaMag))
-                emaInit = true
-            } else {
-                emaI += iqAlpha * (rawI - emaI)
-                emaQ += iqAlpha * (rawQ - emaQ)
-                emaMag += magAlpha * (rawMag - emaMag)
-            }
-            val wrapped = atan2(emaQ, emaI)
-            if (!hasLastPhase) {
-                lastWrappedPhase = wrapped
-                unwrappedPhase = wrapped
-                hasLastPhase = true
-            } else {
-                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                if (glitchRejected || abs(rawDiff) > maxPhaseStepRad) {
-                    // Reject underrun/multipath phase discontinuity instead of baking in a permanent step
-                    glitchRejected = true
-                    lastWrappedPhase = wrapped
-                } else {
-                    unwrappedPhase += rawDiff
-                    lastWrappedPhase = wrapped
-                }
-            }
-            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
-                zeroBaselinePhase = unwrappedPhase
-                appliedZeroGen = targetZeroGen
-            }
-        } else {
-            if (appliedZeroGen != targetZeroGen) {
-                zeroBaselinePhase = Double.NaN
-                appliedZeroGen = targetZeroGen
-            }
-        }
-
-        val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
-        return FrameResult(
-            phaseRad = lastWrappedPhase,
-            unwrappedPhaseRad = unwrappedPhase,
-            deltaPhaseFromZeroRad = deltaZero,
-            magnitude = rawMag,
+        return updateTracker(
+            rawI = rawI,
+            rawQ = rawQ,
+            rawMag = rawMag,
             snrDb = snrDb,
-            isLocked = locked,
-            glitchRejected = glitchRejected,
-            zeroGen = appliedZeroGen
+            isDifferential = false,
+            stereoSeparated = false,
+            windDetected = false,
+            windScore = 0.0
         )
     }
 
-    /** Convenience overload for 16-bit PCM buffers from Android AudioRecord (zero per-block allocation). */
+    /**
+     * Stateless dual-mic probe for a single carrier frequency bin (used during carrier sweeps
+     * without disturbing the active phase unwrapper or EMA tracker).
+     */
+    fun probeStereoBin(
+        left: DoubleArray,
+        right: DoubleArray,
+        length: Int = minOf(left.size, right.size)
+    ): StereoBinProbe {
+        val n = length.coerceAtMost(minOf(left.size, right.size))
+        if (n <= 0) {
+            return StereoBinProbe(carrierFreqHz, 0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -100.0, false)
+        }
+
+        val win = getHannWindow(n)
+        val dOmegaC = TWO_PI * carrierFreqHz / sampleRateHz
+        val dOmegaLow = TWO_PI * (carrierFreqHz - noiseOffsetHz) / sampleRateHz
+        val dOmegaHigh = TWO_PI * (carrierFreqHz + noiseOffsetHz) / sampleRateHz
+
+        var pC = 0.0
+        var pLow = 0.0
+        var pHigh = 0.0
+
+        var sumIL = 0.0; var sumQL = 0.0
+        var sumIR = 0.0; var sumQR = 0.0
+        var sumNLowIL = 0.0; var sumNLowQL = 0.0
+        var sumNHighIL = 0.0; var sumNHighQL = 0.0
+        var sumNLowIR = 0.0; var sumNLowQR = 0.0
+        var sumNHighIR = 0.0; var sumNHighQR = 0.0
+        var sumDiffSq = 0.0
+        var sumEnergy = 0.0
+
+        for (k in 0 until n) {
+            val rl = left[k]
+            val rr = right[k]
+            val lSafe = if (rl.isFinite()) rl else 0.0
+            val rSafe = if (rr.isFinite()) rr else 0.0
+            val diff = lSafe - rSafe
+            sumDiffSq += diff * diff
+            sumEnergy += lSafe * lSafe + rSafe * rSafe
+
+            val w = win[k]
+            val xl = lSafe * w
+            val xr = rSafe * w
+            val cC = 4.0 * cos(pC)
+            val sC = -4.0 * sin(pC)
+            val cL = 4.0 * cos(pLow)
+            val sL = -4.0 * sin(pLow)
+            val cH = 4.0 * cos(pHigh)
+            val sH = -4.0 * sin(pHigh)
+
+            sumIL += xl * cC; sumQL += xl * sC
+            sumIR += xr * cC; sumQR += xr * sC
+            sumNLowIL += xl * cL; sumNLowQL += xl * sL
+            sumNHighIL += xl * cH; sumNHighQL += xl * sH
+            sumNLowIR += xr * cL; sumNLowQR += xr * sL
+            sumNHighIR += xr * cH; sumNHighQR += xr * sH
+
+            pC += dOmegaC
+            if (pC >= TWO_PI) pC -= TWO_PI * kotlin.math.floor(pC / TWO_PI)
+            pLow += dOmegaLow
+            if (pLow >= TWO_PI) pLow -= TWO_PI * kotlin.math.floor(pLow / TWO_PI)
+            pHigh += dOmegaHigh
+            if (pHigh >= TWO_PI) pHigh -= TWO_PI * kotlin.math.floor(pHigh / TWO_PI)
+        }
+
+        val invN = 1.0 / n
+        val rawIL = sumIL * invN; val rawQL = sumQL * invN
+        val rawIR = sumIR * invN; val rawQR = sumQR * invN
+        val magL = hypot(rawIL, rawQL)
+        val magR = hypot(rawIR, rawQR)
+
+        val nFloorL = (0.5 * (hypot(sumNLowIL * invN, sumNLowQL * invN) + hypot(sumNHighIL * invN, sumNHighQL * invN))).coerceAtLeast(1e-9)
+        val nFloorR = (0.5 * (hypot(sumNLowIR * invN, sumNLowQR * invN) + hypot(sumNHighIR * invN, sumNHighQR * invN))).coerceAtLeast(1e-9)
+        val snrL = if (magL < 1e-9) -100.0 else 20.0 * (ln(magL / nFloorL) / ln(10.0))
+        val snrR = if (magR < 1e-9) -100.0 else 20.0 * (ln(magR / nFloorR) / ln(10.0))
+        val effSnr = combineDifferentialSnrDb(snrL, snrR)
+        val relDiff = if (sumEnergy > 1e-12) sqrt(2.0 * sumDiffSq / sumEnergy) else 0.0
+        val separated = sumEnergy > 1e-10 && relDiff > STEREO_MIN_REL_DIFF
+
+        return StereoBinProbe(
+            freqHz = carrierFreqHz,
+            leftI = rawIL,
+            leftQ = rawQL,
+            rightI = rawIR,
+            rightQ = rawQR,
+            snrLeftDb = snrL,
+            snrRightDb = snrR,
+            effSnrDb = effSnr,
+            stereoSeparated = separated
+        )
+    }
+
+    /**
+     * Process a synchronized dual-mic stereo block (left & right channels in [-1, 1]).
+     * Computes cross-channel differential phase arg(Z_far * Z_near*), completely cancelling
+     * TX-RX clock drift, AudioTrack buffer slips, and speaker voice-coil phase drift.
+     * Also evaluates stereo channel independence and incoherent low-frequency wind buffeting.
+     */
+    fun processStereoBlock(
+        left: DoubleArray,
+        right: DoubleArray,
+        length: Int = minOf(left.size, right.size),
+        invertDifferential: Boolean = false
+    ): FrameResult {
+        val n = length.coerceAtMost(minOf(left.size, right.size))
+        if (n <= 0) {
+            return FrameResult(0.0, unwrappedPhase, 0.0, 0.0, -100.0, false, isDifferential = true)
+        }
+
+        val win = getHannWindow(n)
+        val dOmegaC = TWO_PI * carrierFreqHz / sampleRateHz
+        val dOmegaLow = TWO_PI * (carrierFreqHz - noiseOffsetHz) / sampleRateHz
+        val dOmegaHigh = TWO_PI * (carrierFreqHz + noiseOffsetHz) / sampleRateHz
+
+        var pC = carrierPhaseRad
+        var pLow = noiseLowPhaseRad
+        var pHigh = noiseHighPhaseRad
+
+        var sumIL = 0.0; var sumQL = 0.0
+        var sumIR = 0.0; var sumQR = 0.0
+        var sumNLowIL = 0.0; var sumNLowQL = 0.0
+        var sumNHighIL = 0.0; var sumNHighQL = 0.0
+        var sumNLowIR = 0.0; var sumNLowQR = 0.0
+        var sumNHighIR = 0.0; var sumNHighQR = 0.0
+        var sumDiffSq = 0.0
+        var sumEnergy = 0.0
+
+        for (k in 0 until n) {
+            val rl = left[k]
+            val rr = right[k]
+            val lSafe = if (rl.isFinite()) rl else 0.0
+            val rSafe = if (rr.isFinite()) rr else 0.0
+            val diff = lSafe - rSafe
+            sumDiffSq += diff * diff
+            sumEnergy += lSafe * lSafe + rSafe * rSafe
+
+            val w = win[k]
+            val xl = lSafe * w
+            val xr = rSafe * w
+            val cC = 4.0 * cos(pC)
+            val sC = -4.0 * sin(pC)
+            val cL = 4.0 * cos(pLow)
+            val sL = -4.0 * sin(pLow)
+            val cH = 4.0 * cos(pHigh)
+            val sH = -4.0 * sin(pHigh)
+
+            sumIL += xl * cC; sumQL += xl * sC
+            sumIR += xr * cC; sumQR += xr * sC
+            sumNLowIL += xl * cL; sumNLowQL += xl * sL
+            sumNHighIL += xl * cH; sumNHighQL += xl * sH
+            sumNLowIR += xr * cL; sumNLowQR += xr * sL
+            sumNHighIR += xr * cH; sumNHighQR += xr * sH
+
+            pC += dOmegaC
+            if (pC >= TWO_PI) pC -= TWO_PI * kotlin.math.floor(pC / TWO_PI)
+            pLow += dOmegaLow
+            if (pLow >= TWO_PI) pLow -= TWO_PI * kotlin.math.floor(pLow / TWO_PI)
+            pHigh += dOmegaHigh
+            if (pHigh >= TWO_PI) pHigh -= TWO_PI * kotlin.math.floor(pHigh / TWO_PI)
+        }
+
+        carrierPhaseRad = pC
+        noiseLowPhaseRad = pLow
+        noiseHighPhaseRad = pHigh
+
+        val invN = 1.0 / n
+        val rawIL = sumIL * invN; val rawQL = sumQL * invN
+        val rawIR = sumIR * invN; val rawQR = sumQR * invN
+        val magL = hypot(rawIL, rawQL)
+        val magR = hypot(rawIR, rawQR)
+
+        val nFloorL = (0.5 * (hypot(sumNLowIL * invN, sumNLowQL * invN) + hypot(sumNHighIL * invN, sumNHighQL * invN))).coerceAtLeast(1e-9)
+        val nFloorR = (0.5 * (hypot(sumNLowIR * invN, sumNLowQR * invN) + hypot(sumNHighIR * invN, sumNHighQR * invN))).coerceAtLeast(1e-9)
+        val snrL = if (magL < 1e-9) -100.0 else 20.0 * (ln(magL / nFloorL) / ln(10.0))
+        val snrR = if (magR < 1e-9) -100.0 else 20.0 * (ln(magR / nFloorR) / ln(10.0))
+        val effSnrDb = combineDifferentialSnrDb(snrL, snrR)
+
+        val relDiff = if (sumEnergy > 1e-12) sqrt(2.0 * sumDiffSq / sumEnergy) else 0.0
+        val separated = sumEnergy > 1e-10 && relDiff > STEREO_MIN_REL_DIFF
+
+        // Differential cross-phasor Z_diff = (Z_far * Z_near*) / |Z_near| so |Z_diff| == |Z_far|
+        val farI = if (invertDifferential) rawIR else rawIL
+        val farQ = if (invertDifferential) rawQR else rawQL
+        val nearI = if (invertDifferential) rawIL else rawIR
+        val nearQ = if (invertDifferential) rawQL else rawQR
+        val nearMag = hypot(nearI, nearQ).coerceAtLeast(1e-12)
+        val diffI = (farI * nearI + farQ * nearQ) / nearMag
+        val diffQ = (farQ * nearI - farI * nearQ) / nearMag
+        val farMag = hypot(farI, farQ)
+
+        val (windDetected, windScore) = detectIncoherentWind(left, right, n, separated)
+
+        return updateTracker(
+            rawI = diffI,
+            rawQ = diffQ,
+            rawMag = farMag,
+            snrDb = effSnrDb,
+            isDifferential = true,
+            stereoSeparated = separated,
+            windDetected = windDetected,
+            windScore = windScore
+        )
+    }
+
+    /**
+     * Detect turbulent low-frequency (<160 Hz) wind buffeting using dual-mic incoherence.
+     * Distant room noise (traffic, HVAC, bass music) arrives in-phase at both mics (corr > 0.7),
+     * whereas wind vortices across mic ports produce high low-frequency RMS with low coherence.
+     */
+    private fun detectIncoherentWind(
+        left: DoubleArray,
+        right: DoubleArray,
+        n: Int,
+        stereoSeparated: Boolean
+    ): Pair<Boolean, Double> {
+        if (!stereoSeparated || n < WIND_SUBFRAMES * 8) return false to 0.0
+        val subLen = n / WIND_SUBFRAMES
+        val invSub = 1.0 / subLen
+        var grandL = 0.0
+        var grandR = 0.0
+        for (s in 0 until WIND_SUBFRAMES) {
+            val base = s * subLen
+            var sl = 0.0
+            var sr = 0.0
+            for (k in 0 until subLen) {
+                val vl = left[base + k]
+                val vr = right[base + k]
+                if (vl.isFinite()) sl += vl
+                if (vr.isFinite()) sr += vr
+            }
+            val ml = sl * invSub
+            val mr = sr * invSub
+            windSubMeanL[s] = ml
+            windSubMeanR[s] = mr
+            grandL += ml
+            grandR += mr
+        }
+        grandL /= WIND_SUBFRAMES
+        grandR /= WIND_SUBFRAMES
+
+        var varL = 0.0
+        var varR = 0.0
+        var cov = 0.0
+        for (s in 0 until WIND_SUBFRAMES) {
+            val dl = windSubMeanL[s] - grandL
+            val dr = windSubMeanR[s] - grandR
+            varL += dl * dl
+            varR += dr * dr
+            cov += dl * dr
+        }
+        val rmsL = sqrt(varL / WIND_SUBFRAMES)
+        val rmsR = sqrt(varR / WIND_SUBFRAMES)
+        val peakLfRms = max(rmsL, rmsR)
+        if (peakLfRms < 1e-6) return false to 0.0
+
+        val denom = sqrt(varL * varR)
+        val corr = if (denom > 1e-12) (cov / denom).coerceIn(-1.0, 1.0) else 0.0
+        val incoherence = (1.0 - corr).coerceIn(0.0, 1.5)
+        val score = (peakLfRms / WIND_RMS_THRESHOLD) * incoherence
+        val detected = peakLfRms > WIND_RMS_THRESHOLD && corr < WIND_MAX_COHERENCE
+        return detected to score
+    }
+
+    private fun combineDifferentialSnrDb(snrLeftDb: Double, snrRightDb: Double): Double {
+        if (!snrLeftDb.isFinite() || !snrRightDb.isFinite()) return -100.0
+        if (snrLeftDb <= -90.0 || snrRightDb <= -90.0) return -100.0
+        val linL = 10.0.pow(snrLeftDb.coerceIn(-40.0, 80.0) / 10.0)
+        val linR = 10.0.pow(snrRightDb.coerceIn(-40.0, 80.0) / 10.0)
+        val effLin = (linL * linR) / (linL + linR).coerceAtLeast(1e-12)
+        return if (effLin <= 1e-10) -100.0 else 10.0 * (ln(effLin) / ln(10.0))
+    }
+
+    /** Convenience overload for 16-bit mono PCM buffers from Android AudioRecord (zero per-block allocation). */
     fun processPcm16(pcm: ShortArray, length: Int = pcm.size): FrameResult {
         val n = length.coerceAtMost(pcm.size)
         if (pcmWorkBuf.size < n) {
@@ -429,5 +1039,51 @@ class LockInDemodulator(
             norm[i] = pcm[i].toDouble() / 32768.0
         }
         return processBlock(norm, n)
+    }
+
+    /** De-interleave stereo 16-bit PCM (L, R, L, R...) into pre-allocated work buffers and demodulate differentially. */
+    fun processStereoPcm16(
+        interleavedPcm: ShortArray,
+        sampleCount: Int = interleavedPcm.size,
+        invertDifferential: Boolean = false
+    ): FrameResult {
+        val frames = (sampleCount.coerceAtMost(interleavedPcm.size)) / 2
+        if (frames <= 0) {
+            return FrameResult(0.0, unwrappedPhase, 0.0, 0.0, -100.0, false, isDifferential = true)
+        }
+        ensureStereoBuffers(frames)
+        val lBuf = leftWorkBuf
+        val rBuf = rightWorkBuf
+        for (i in 0 until frames) {
+            val base = i * 2
+            lBuf[i] = interleavedPcm[base].toDouble() / 32768.0
+            rBuf[i] = interleavedPcm[base + 1].toDouble() / 32768.0
+        }
+        return processStereoBlock(lBuf, rBuf, frames, invertDifferential)
+    }
+
+    /** Stateless stereo 16-bit PCM carrier-sweep bin probe (zero per-block allocation). */
+    fun probeStereoPcm16(
+        interleavedPcm: ShortArray,
+        sampleCount: Int = interleavedPcm.size
+    ): StereoBinProbe {
+        val frames = (sampleCount.coerceAtMost(interleavedPcm.size)) / 2
+        if (frames <= 0) {
+            return StereoBinProbe(carrierFreqHz, 0.0, 0.0, 0.0, 0.0, -100.0, -100.0, -100.0, false)
+        }
+        ensureStereoBuffers(frames)
+        val lBuf = leftWorkBuf
+        val rBuf = rightWorkBuf
+        for (i in 0 until frames) {
+            val base = i * 2
+            lBuf[i] = interleavedPcm[base].toDouble() / 32768.0
+            rBuf[i] = interleavedPcm[base + 1].toDouble() / 32768.0
+        }
+        return probeStereoBin(lBuf, rBuf, frames)
+    }
+
+    private fun ensureStereoBuffers(frames: Int) {
+        if (leftWorkBuf.size < frames) leftWorkBuf = DoubleArray(frames)
+        if (rightWorkBuf.size < frames) rightWorkBuf = DoubleArray(frames)
     }
 }

@@ -20,6 +20,8 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import com.mobilethermo.physics.CramerAcoustics
 import com.mobilethermo.physics.LockInDemodulator
+import com.mobilethermo.physics.StereoBinProbe
+import com.mobilethermo.physics.StereoSweepAnalyzer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,15 +31,20 @@ import kotlin.math.sin
 
 /**
  * Production Android Acoustic Phase Interferometer Engine.
- * Emits a low-amplitude (<= -20 dBFS), soft-ramped CW near-ultrasonic tone (14.0-20.5 kHz)
- * using a continuous wrapped phase accumulator and demodulates the direct speaker-to-mic path
- * with a coherent I/Q lock-in detector.
+ * Emits a volume-normalized, low-SPL (<= -17 to -31 dBFS), soft-ramped CW near-ultrasonic tone
+ * (14.0-20.5 kHz) using a continuous wrapped phase accumulator and demodulates via:
+ * 1. Dual-mic differential stereo capture (CHANNEL_IN_STEREO, arg(Z_far * Z_near*)) when true
+ *    spatially separated top/bottom microphones are verified at runtime — cancelling TX-RX clock
+ *    skew, AudioTrack underruns, and speaker voice-coil phase drift;
+ * 2. Automatic single-mic coherent I/Q lock-in fallback on mono-only or mono-duplicated HALs.
  *
  * Safety & compatibility:
  * - Auto-mutes when wired/USB/Bluetooth headphones or hearing aids are connected.
  * - Detects muted media volume (STREAM_MUSIC == 0) and reports Status.MUTED.
- * - Falls back cleanly from 48 kHz to 44.1 kHz if needed.
- * - Uses UNPROCESSED audio source when supported (API 24+), falling back to VOICE_RECOGNITION.
+ * - Scales digital TX amplitude inversely against STREAM_MUSIC volume to suppress room multipath
+ *   reverberation and speaker diaphragm excursion drift.
+ * - Falls back cleanly from 48 kHz to 44.1 kHz and stereo to mono capture if needed.
+ * - Probes UNPROCESSED -> CAMCORDER -> VOICE_RECOGNITION audio sources.
  * - Unblocks native AudioTrack/AudioRecord I/O before joining threads on stop().
  * - Zero fake data: reports IDLE / PERMISSION_DENIED / HEADPHONES_BLOCKED / MUTED / ERROR honestly.
  */
@@ -45,6 +52,10 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     enum class Status {
         IDLE, SWEEPING, SETTLING, LOCKED, PERMISSION_DENIED, HEADPHONES_BLOCKED, MUTED, ERROR
+    }
+
+    enum class CaptureMode {
+        NONE, MONO, DUAL_MIC
     }
 
     data class AcousticReading(
@@ -55,14 +66,22 @@ class AcousticInterferometerEngine(private val context: Context) {
         val deltaTC: Double = 0.0,
         val isLocked: Boolean = false,
         val pathLengthM: Double = DEFAULT_PATH_LENGTH_M,
-        val zeroGen: Int = 0
+        val zeroGen: Int = 0,
+        val captureMode: CaptureMode = CaptureMode.NONE,
+        val windDetected: Boolean = false,
+        val estimatedPathLengthM: Double = Double.NaN,
+        val groupDelayCoherence: Double = 0.0
     )
 
     companion object {
         const val DEFAULT_PATH_LENGTH_M = 0.14
+        private const val DEFAULT_DUAL_MIC_MONO_SPEAKER_PATH_M = 0.130
         private val SUPPORTED_SAMPLE_RATES = intArrayOf(48_000, 44_100)
         private const val BLOCK_DURATION_MS = 100
-        private const val TX_AMPLITUDE = 0.09 // ~ -20.9 dBFS safe near-ultrasonic level
+        private const val BASE_TX_AMPLITUDE = 0.09 // ~ -20.9 dBFS nominal at 30% media volume
+        private const val TARGET_EFFECTIVE_SPL_AMP = 0.027 // ~ -31 dBFS at 100% media volume
+        private const val MIN_TX_AMPLITUDE = 0.025
+        private const val MAX_TX_AMPLITUDE = 0.14
         private const val TWO_PI = 2.0 * PI
         private val SWEEP_FREQS_HZ = doubleArrayOf(
             14_000.0, 15_000.0, 16_000.0, 17_000.0, 17_500.0, 18_000.0,
@@ -98,11 +117,17 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     @Volatile private var activeFreqHz: Double = 18_000.0
     @Volatile private var activeSampleRateHz: Int = 48_000
+    @Volatile private var targetTxAmplitude: Double = BASE_TX_AMPLITUDE
     @Volatile private var refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C
     @Volatile private var rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION
     @Volatile private var pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
     @Volatile private var pathLengthM: Double = DEFAULT_PATH_LENGTH_M
+    @Volatile private var calibratedPathLengthM: Double = Double.NaN
     @Volatile private var stereoLeftOnly: Boolean = true
+    @Volatile private var activeCaptureMode: CaptureMode = CaptureMode.NONE
+    @Volatile private var invertDifferential: Boolean = false
+    @Volatile private var sweepEstimatedPathM: Double = Double.NaN
+    @Volatile private var sweepGroupDelayCoherence: Double = 0.0
 
     @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 18_000.0)
     private val lifecycleLock = Any()
@@ -153,6 +178,31 @@ class AcousticInterferometerEngine(private val context: Context) {
         stereoLeftOnly = hasDualSpeakers
     }
 
+    fun updateCalibratedPathLength(newCalibratedPathM: Double?) {
+        calibratedPathLengthM = if (newCalibratedPathM != null && newCalibratedPathM.isFinite()) {
+            newCalibratedPathM.coerceIn(0.02, 0.24)
+        } else {
+            Double.NaN
+        }
+    }
+
+    /** Compute effective speaker-to-mic acoustic baseline L (m) for current capture mode & calibration. */
+    private fun effectivePathLengthM(): Double {
+        val cal = calibratedPathLengthM
+        if (cal.isFinite()) return cal
+        val nominal = pathLengthM
+        if (activeCaptureMode == CaptureMode.DUAL_MIC && !stereoLeftOnly && nominal < 0.06) {
+            // Mono-speaker phones gain full top-to-bottom mic baseline in dual-mic stereo mode
+            val est = sweepEstimatedPathM
+            return if (sweepGroupDelayCoherence >= 0.75 && est.isFinite() && est in 0.07..0.19) {
+                est
+            } else {
+                DEFAULT_DUAL_MIC_MONO_SPEAKER_PATH_M
+            }
+        }
+        return nominal
+    }
+
     fun zeroBaseline(): Int = demodulator.zeroBaseline()
 
     fun requestCarrierSweep() {
@@ -191,18 +241,14 @@ class AcousticInterferometerEngine(private val context: Context) {
             return false
         }
 
-        val audioSource = selectBestAudioSource()
+        val captureCandidates = buildCaptureCandidates()
         var chosenRate = -1
+        var chosenStereoRx = false
         var chosenRec: AudioRecord? = null
         var chosenTrack: AudioTrack? = null
 
         for (rate in SUPPORTED_SAMPLE_RATES) {
             val blockSamples = (rate * BLOCK_DURATION_MS) / 1000
-            val minRecBuf = AudioRecord.getMinBufferSize(
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
             // Use STEREO output so dual-speaker phones can route LEFT_ONLY (avoiding bottom-speaker
             // 3 cm domination and dual-speaker destructive interference).
             val minPlayBuf = AudioTrack.getMinBufferSize(
@@ -210,33 +256,49 @@ class AcousticInterferometerEngine(private val context: Context) {
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            if (minRecBuf <= 0 || minPlayBuf <= 0) continue
+            if (minPlayBuf <= 0) continue
 
-            val recBufBytes = maxOf(minRecBuf * 2, blockSamples * 4)
             // Keep TX buffer compact (~40-80 ms) so frequency sweep transitions settle within 200 ms
             val txTargetBytes = ((rate * 40) / 1000) * 4 // 40 ms * 2ch * 2 bytes
             val playBufBytes = maxOf(minPlayBuf, txTargetBytes)
 
-            val rec = try {
-                AudioRecord.Builder()
-                    .setAudioSource(audioSource)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(rate)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(recBufBytes)
-                    .build()
-            } catch (_: Throwable) {
-                null
+            var initializedRec: AudioRecord? = null
+            var recIsStereo = false
+            for ((source, channelMask) in captureCandidates) {
+                val isStereo = (channelMask == AudioFormat.CHANNEL_IN_STEREO)
+                val minRecBuf = AudioRecord.getMinBufferSize(
+                    rate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minRecBuf <= 0) continue
+                val bytesPerFrame = if (isStereo) 4 else 2
+                val recBufBytes = maxOf(minRecBuf * 2, blockSamples * bytesPerFrame * 2)
+                val rec = try {
+                    AudioRecord.Builder()
+                        .setAudioSource(source)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(rate)
+                                .setChannelMask(channelMask)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(recBufBytes)
+                        .build()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    initializedRec = rec
+                    recIsStereo = isStereo
+                    break
+                } else {
+                    rec?.release()
+                }
             }
 
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec?.release()
-                continue
-            }
+            if (initializedRec == null) continue
 
             val track = try {
                 AudioTrack.Builder()
@@ -261,13 +323,14 @@ class AcousticInterferometerEngine(private val context: Context) {
             }
 
             if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
-                rec.release()
+                initializedRec.release()
                 track?.release()
                 continue
             }
 
             chosenRate = rate
-            chosenRec = rec
+            chosenStereoRx = recIsStereo
+            chosenRec = initializedRec
             chosenTrack = track
             break
         }
@@ -279,6 +342,11 @@ class AcousticInterferometerEngine(private val context: Context) {
         }
 
         activeSampleRateHz = chosenRate
+        targetTxAmplitude = computeAdaptiveTxAmplitude()
+        activeCaptureMode = if (chosenStereoRx) CaptureMode.DUAL_MIC else CaptureMode.MONO
+        invertDifferential = false
+        sweepEstimatedPathM = Double.NaN
+        sweepGroupDelayCoherence = 0.0
         val blockSamples = (chosenRate * BLOCK_DURATION_MS) / 1000
         demodulator = LockInDemodulator(sampleRateHz = chosenRate, carrierHz = activeFreqHz)
 
@@ -296,11 +364,12 @@ class AcousticInterferometerEngine(private val context: Context) {
         _reading.value = AcousticReading(
             status = if (sweepFirst) Status.SWEEPING else Status.SETTLING,
             carrierFreqHz = activeFreqHz,
-            pathLengthM = pathLengthM
+            pathLengthM = effectivePathLengthM(),
+            captureMode = activeCaptureMode
         )
 
         val tx = Thread({ runTxLoop(chosenTrack, chosenRate) }, "MT-Acoustic-TX")
-        val rx = Thread({ runRxLoop(chosenRec, chosenRate, blockSamples) }, "MT-Acoustic-RX")
+        val rx = Thread({ runRxLoop(chosenRec, chosenRate, blockSamples, chosenStereoRx) }, "MT-Acoustic-RX")
         txThread = tx
         rxThread = rx
         tx.start()
@@ -329,10 +398,12 @@ class AcousticInterferometerEngine(private val context: Context) {
             abandonAudioFocus()
 
             if (!wasRunning && audioTrack == null && audioRecord == null) {
+                activeCaptureMode = CaptureMode.NONE
                 _reading.value = AcousticReading(
                     status = finalStatus,
                     carrierFreqHz = activeFreqHz,
-                    pathLengthM = pathLengthM
+                    pathLengthM = effectivePathLengthM(),
+                    captureMode = CaptureMode.NONE
                 )
                 return
             }
@@ -361,11 +432,13 @@ class AcousticInterferometerEngine(private val context: Context) {
 
             runCatching { tr?.release() }
             runCatching { rec?.release() }
+            activeCaptureMode = CaptureMode.NONE
 
             _reading.value = AcousticReading(
                 status = finalStatus,
                 carrierFreqHz = activeFreqHz,
-                pathLengthM = pathLengthM
+                pathLengthM = effectivePathLengthM(),
+                captureMode = CaptureMode.NONE
             )
         }
     }
@@ -376,17 +449,21 @@ class AcousticInterferometerEngine(private val context: Context) {
         val buf = ShortArray(chunkFrames * 2) // stereo interleaved (L, R)
         var txPhaseRad = 0.0
         var rampGain = 0.0
+        var smoothAmp = targetTxAmplitude
         val rampStep = 1.0 / (sampleRateHz * 0.05) // 50 ms soft fade-in
+        val ampAlpha = 1.0 / (sampleRateHz * 0.05)
 
         try {
             track.play()
             while (running.get()) {
                 val freq = activeFreqHz
                 val leftOnly = stereoLeftOnly
+                val tgtAmp = targetTxAmplitude
                 val dPhase = TWO_PI * freq / sampleRateHz
                 for (i in 0 until chunkFrames) {
                     if (rampGain < 1.0) rampGain = (rampGain + rampStep).coerceAtMost(1.0)
-                    val s = sin(txPhaseRad) * TX_AMPLITUDE * rampGain
+                    smoothAmp += (tgtAmp - smoothAmp) * ampAlpha
+                    val s = sin(txPhaseRad) * smoothAmp * rampGain
                     val pcm = (s * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
                     val base = i * 2
                     buf[base] = pcm
@@ -409,10 +486,12 @@ class AcousticInterferometerEngine(private val context: Context) {
         }
     }
 
-    private fun runRxLoop(rec: AudioRecord, sampleRateHz: Int, blockSamples: Int) {
+    private fun runRxLoop(rec: AudioRecord, sampleRateHz: Int, blockSamples: Int, isStereoStream: Boolean) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val buf = ShortArray(blockSamples)
+        val rawBuf = ShortArray(if (isStereoStream) blockSamples * 2 else blockSamples)
+        val monoFallbackBuf = ShortArray(blockSamples)
         var settleBlocks = 0
+        var consecutiveDupStereoBlocks = 0
         var lastUnderrunCount = runCatching { audioTrack?.underrunCount ?: 0 }.getOrDefault(0)
 
         try {
@@ -426,24 +505,54 @@ class AcousticInterferometerEngine(private val context: Context) {
                     stopInternal(Status.MUTED)
                     return
                 }
+                targetTxAmplitude = computeAdaptiveTxAmplitude()
 
                 if (sweepRequested.compareAndSet(true, false)) {
-                    performCarrierSweep(rec, sampleRateHz, buf)
+                    performCarrierSweep(rec, sampleRateHz, rawBuf, isStereoStream)
                     if (!running.get()) return
                     demodulator.setCarrierFreq(activeFreqHz)
                     settleBlocks = 5 // 500 ms settle before publishing deltaT
+                    consecutiveDupStereoBlocks = 0
                 }
 
-                val readCount = readFullBlock(rec, buf)
+                val readCount = readFullBlock(rec, rawBuf)
                 if (readCount <= 0) continue
 
+                val useDifferential = isStereoStream && activeCaptureMode == CaptureMode.DUAL_MIC
                 val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)
                 if (curUnderruns != lastUnderrunCount) {
                     lastUnderrunCount = curUnderruns
-                    demodulator.markExternalGlitch()
+                    // Dual-mic differential phase cancels TX underruns; only flag glitch in single-mic mode
+                    if (!useDifferential) {
+                        demodulator.markExternalGlitch()
+                    }
                 }
 
-                val res = demodulator.processPcm16(buf, readCount)
+                val res = if (useDifferential) {
+                    val stereoRes = demodulator.processStereoPcm16(rawBuf, readCount, invertDifferential)
+                    if (stereoRes.isLocked && !stereoRes.stereoSeparated) {
+                        consecutiveDupStereoBlocks++
+                        if (consecutiveDupStereoBlocks >= 10) {
+                            // HAL is duplicating mono onto both stereo channels -> fall back cleanly to MONO
+                            activeCaptureMode = CaptureMode.MONO
+                            demodulator.reset()
+                            settleBlocks = 3
+                        }
+                    } else if (stereoRes.stereoSeparated) {
+                        consecutiveDupStereoBlocks = 0
+                    }
+                    stereoRes
+                } else if (isStereoStream) {
+                    val frames = (readCount / 2).coerceAtMost(monoFallbackBuf.size)
+                    for (i in 0 until frames) {
+                        monoFallbackBuf[i] = rawBuf[i * 2]
+                    }
+                    demodulator.processPcm16(monoFallbackBuf, frames)
+                } else {
+                    demodulator.processPcm16(rawBuf, readCount)
+                }
+
+                val effPathM = effectivePathLengthM()
                 if (settleBlocks > 0) {
                     settleBlocks--
                     if (settleBlocks == 0) demodulator.zeroBaseline()
@@ -454,15 +563,19 @@ class AcousticInterferometerEngine(private val context: Context) {
                         deltaPhaseRad = 0.0,
                         deltaTC = 0.0,
                         isLocked = false,
-                        pathLengthM = pathLengthM,
-                        zeroGen = res.zeroGen
+                        pathLengthM = effPathM,
+                        zeroGen = res.zeroGen,
+                        captureMode = activeCaptureMode,
+                        windDetected = res.windDetected,
+                        estimatedPathLengthM = sweepEstimatedPathM,
+                        groupDelayCoherence = sweepGroupDelayCoherence
                     )
                     continue
                 }
 
                 val deltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
                     deltaPhiRad = res.deltaPhaseFromZeroRad,
-                    pathLengthM = pathLengthM,
+                    pathLengthM = effPathM,
                     freqHz = activeFreqHz,
                     refTempC = refTempC,
                     rhFraction = rhFraction,
@@ -476,8 +589,12 @@ class AcousticInterferometerEngine(private val context: Context) {
                     deltaPhaseRad = res.deltaPhaseFromZeroRad,
                     deltaTC = deltaT,
                     isLocked = res.isLocked,
-                    pathLengthM = pathLengthM,
-                    zeroGen = res.zeroGen
+                    pathLengthM = effPathM,
+                    zeroGen = res.zeroGen,
+                    captureMode = activeCaptureMode,
+                    windDetected = res.windDetected,
+                    estimatedPathLengthM = sweepEstimatedPathM,
+                    groupDelayCoherence = sweepGroupDelayCoherence
                 )
             }
         } catch (_: Throwable) {
@@ -487,10 +604,16 @@ class AcousticInterferometerEngine(private val context: Context) {
         }
     }
 
-    private fun performCarrierSweep(rec: AudioRecord, sampleRateHz: Int, buf: ShortArray) {
+    private fun performCarrierSweep(
+        rec: AudioRecord,
+        sampleRateHz: Int,
+        rawBuf: ShortArray,
+        isStereoStream: Boolean
+    ) {
         var bestFreq = 18_000.0
         var bestSnr = -100.0
         val probeDemod = LockInDemodulator(sampleRateHz = sampleRateHz, carrierHz = 18_000.0)
+        val stereoProbes = if (isStereoStream) ArrayList<StereoBinProbe>(SWEEP_FREQS_HZ.size) else null
 
         for (f in SWEEP_FREQS_HZ) {
             if (!running.get()) return
@@ -500,22 +623,48 @@ class AcousticInterferometerEngine(private val context: Context) {
                 carrierFreqHz = f,
                 snrDb = bestSnr,
                 isLocked = false,
-                pathLengthM = pathLengthM
+                pathLengthM = effectivePathLengthM(),
+                captureMode = activeCaptureMode
             )
             // Discard 2 full blocks (200 ms) so TX AudioTrack + HAL + air + RX buffers flush the previous carrier
-            readFullBlock(rec, buf)
-            readFullBlock(rec, buf)
-            val n = readFullBlock(rec, buf)
+            readFullBlock(rec, rawBuf)
+            readFullBlock(rec, rawBuf)
+            val n = readFullBlock(rec, rawBuf)
             if (n > 0) {
                 probeDemod.setCarrierFreq(f)
-                val res = probeDemod.processPcm16(buf, n)
-                if (res.snrDb > bestSnr) {
-                    bestSnr = res.snrDb
-                    bestFreq = f
+                if (isStereoStream && stereoProbes != null) {
+                    val probe = probeDemod.probeStereoPcm16(rawBuf, n)
+                    stereoProbes.add(probe)
+                    val displaySnr = if (probe.stereoSeparated) probe.effSnrDb else maxOf(probe.snrLeftDb, probe.snrRightDb)
+                    if (displaySnr > bestSnr) {
+                        bestSnr = displaySnr
+                        bestFreq = f
+                    }
+                } else {
+                    val res = probeDemod.processPcm16(rawBuf, n)
+                    if (res.snrDb > bestSnr) {
+                        bestSnr = res.snrDb
+                        bestFreq = f
+                    }
                 }
             }
         }
-        activeFreqHz = bestFreq
+
+        if (isStereoStream && stereoProbes != null && stereoProbes.isNotEmpty()) {
+            val c0 = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
+            val summary = StereoSweepAnalyzer.analyze(stereoProbes, soundSpeedMps = c0)
+            activeCaptureMode = if (summary.stereoConfirmed) CaptureMode.DUAL_MIC else CaptureMode.MONO
+            invertDifferential = summary.invertDifferential
+            sweepEstimatedPathM = summary.estimatedPathLengthM
+            sweepGroupDelayCoherence = summary.groupDelayCoherence
+            activeFreqHz = summary.bestFreqHz
+        } else {
+            activeCaptureMode = CaptureMode.MONO
+            invertDifferential = false
+            sweepEstimatedPathM = Double.NaN
+            sweepGroupDelayCoherence = 0.0
+            activeFreqHz = bestFreq
+        }
     }
 
     private fun readFullBlock(rec: AudioRecord, dst: ShortArray): Int {
@@ -528,13 +677,32 @@ class AcousticInterferometerEngine(private val context: Context) {
         return offset
     }
 
-    private fun selectBestAudioSource(): Int {
+    /**
+     * Volume-adaptive TX amplitude (AcuTe+ Appendix B): keeps physical acoustic SPL low and
+     * consistent across media-volume settings to suppress distant room reverberation and speaker
+     * diaphragm excursion drift.
+     */
+    private fun computeAdaptiveTxAmplitude(): Double {
+        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val volFrac = (curVol.toDouble() / maxVol.toDouble()).coerceIn(0.05, 1.0)
+        return (TARGET_EFFECTIVE_SPL_AMP / volFrac).coerceIn(MIN_TX_AMPLITUDE, MAX_TX_AMPLITUDE)
+    }
+
+    private fun buildCaptureCandidates(): List<Pair<Int, Int>> {
         val supportsUnprocessed =
             audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
-        return if (supportsUnprocessed) {
-            MediaRecorder.AudioSource.UNPROCESSED
-        } else {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        return buildList {
+            if (supportsUnprocessed) {
+                add(MediaRecorder.AudioSource.UNPROCESSED to AudioFormat.CHANNEL_IN_STEREO)
+            }
+            // CAMCORDER exposes raw stereo top+bottom microphones on most Android OEMs without voice mono-mix
+            add(MediaRecorder.AudioSource.CAMCORDER to AudioFormat.CHANNEL_IN_STEREO)
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION to AudioFormat.CHANNEL_IN_STEREO)
+            if (supportsUnprocessed) {
+                add(MediaRecorder.AudioSource.UNPROCESSED to AudioFormat.CHANNEL_IN_MONO)
+            }
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION to AudioFormat.CHANNEL_IN_MONO)
         }
     }
 

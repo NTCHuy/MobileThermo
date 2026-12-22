@@ -245,6 +245,37 @@ class SensorFusionFilter {
         acousticOnlyVarC2 = 0.04
     }
 
+    /** Anchor absolute ambient estimate to a user-provided reference thermometer reading. */
+    fun anchorToReference(refTempC: Double) {
+        if (!refTempC.isFinite()) return
+        val clamped = refTempC.coerceIn(-20.0, 60.0)
+        fusedAmbC = clamped
+        baselineAmbC = clamped
+        pAmb = 0.25
+        initialized = true
+        wasAcousticActive = false
+        acousticOnlyDeltaC = 0.0
+        acousticOnlyVarC2 = 0.04
+    }
+
+    /**
+     * Seed absolute ambient estimate from an automatic stationary Thermal-RC calibration soak.
+     * Preserves honest RC posterior variance so pure acoustic tracking can carry T_amb forward
+     * with realistic U_95 even when continuous live battery fusion is switched OFF.
+     */
+    fun seedFromAutoThermalRc(seedTempC: Double, seedVarianceC2: Double) {
+        if (!seedTempC.isFinite()) return
+        val clamped = seedTempC.coerceIn(-20.0, 60.0)
+        val safeVar = if (seedVarianceC2.isFinite()) seedVarianceC2.coerceIn(0.49, 16.0) else 2.25
+        fusedAmbC = clamped
+        baselineAmbC = clamped
+        pAmb = safeVar
+        initialized = true
+        wasAcousticActive = false
+        acousticOnlyDeltaC = 0.0
+        acousticOnlyVarC2 = 0.04
+    }
+
     fun update(
         dtSec: Double,
         rcAmbientC: Double,
@@ -255,12 +286,16 @@ class SensorFusionFilter {
         hwAmbientC: Double?,
         isCharging: Boolean,
         motionRegime: DeviceMotionRegime,
-        minutesSinceCal: Double
+        minutesSinceCal: Double,
+        isDualMicDifferential: Boolean = false,
+        windDetected: Boolean = false,
+        referenceAnchored: Boolean = false
     ): FusionOutput {
         val dt = if (dtSec.isFinite()) dtSec.coerceIn(0.05, 60.0) else 0.5
         val rcValid = rcAmbientC.isFinite()
         val hwValid = hwAmbientC != null && hwAmbientC.isFinite()
         val acousticUsable = acousticGateOpen &&
+            !windDetected &&
             acousticDeltaStepC.isFinite() &&
             acousticSnrDb.isFinite() &&
             acousticSnrDb >= 14.0
@@ -291,7 +326,11 @@ class SensorFusionFilter {
                 wasAcousticActive = true
                 acousticBlend = 1.0
                 val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
-                val sigmaCal = (0.015 * safeMin).coerceAtMost(0.80)
+                val sigmaCal = if (isDualMicDifferential) {
+                    (0.006 * safeMin).coerceAtMost(0.35)
+                } else {
+                    (0.015 * safeMin).coerceAtMost(0.80)
+                }
                 val u95 = (1.96 * sqrt(acousticOnlyVarC2 + sigmaCal * sigmaCal)).coerceIn(0.15, 12.0)
                 val conf = (100.0 - u95 * 14.0 + 12.0).toInt().coerceIn(5, 98)
                 return FusionOutput(
@@ -346,7 +385,8 @@ class SensorFusionFilter {
             val effectiveR = rRc * corrScale * (1.0 + 19.0 * acousticBlend)
             val k = pAmb / (pAmb + effectiveR)
             fusedAmbC += k * (rcAmbientC - fusedAmbC)
-            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(0.49) // >= 0.70 K 1-sigma uncalibrated battery-RC floor
+            val rcFloor = if (referenceAnchored) 0.25 else 0.49 // 0.50 K calibrated vs 0.70 K uncalibrated 1-sigma floor
+            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(rcFloor)
         }
 
         // 3. Optional Hardware Ambient Thermistor anchor (scaled by 2 s correlation time)
@@ -364,21 +404,34 @@ class SensorFusionFilter {
             DeviceMotionRegime.HELD_IN_HAND -> 0.85
             DeviceMotionRegime.IN_MOTION -> 0.60
         }
+        val sigmaWind = if (windDetected) 1.20 else 0.0
         val sigmaCal = if (acousticUsable) {
             val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
-            (0.015 * safeMin).coerceAtMost(0.80)
+            if (isDualMicDifferential) {
+                (0.006 * safeMin).coerceAtMost(0.35)
+            } else {
+                (0.015 * safeMin).coerceAtMost(0.80)
+            }
         } else {
             0.0
         }
-        val u1Sigma = sqrt(pAmb + sigmaChg * sigmaChg + sigmaHand * sigmaHand + sigmaCal * sigmaCal)
+        val u1Sigma = sqrt(
+            pAmb +
+                sigmaChg * sigmaChg +
+                sigmaHand * sigmaHand +
+                sigmaWind * sigmaWind +
+                sigmaCal * sigmaCal
+        )
         val u95 = (1.96 * u1Sigma).coerceIn(0.15, 12.0)
 
         // Calibrated 0..100 confidence score mapped from uncertainty and active channels
         var conf = (100.0 - u95 * 14.0).toInt()
-        if (acousticUsable) conf += 12
+        if (acousticUsable) conf += if (isDualMicDifferential) 16 else 12
         if (hwValid) conf += 10
+        if (referenceAnchored) conf += 6
         if (isCharging) conf -= 18
         if (motionRegime != DeviceMotionRegime.STATIONARY_FLAT) conf -= 15
+        if (windDetected) conf -= 20
         conf = conf.coerceIn(5, 98)
 
         val deltaT = if (fusedAmbC.isFinite() && baselineAmbC.isFinite()) {

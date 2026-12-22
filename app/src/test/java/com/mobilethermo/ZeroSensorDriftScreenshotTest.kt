@@ -75,6 +75,7 @@ class ZeroSensorDriftScreenshotTest {
         captureScreenshot("A_01_zero_sensor.png", "A zero-sensor", vm)
 
         val state = vm.uiState.value
+        assertFalse("Battery RC should start OFF in standby by default", state.thermalRcEnabled)
         assertTrue("Expected NaN deltaTC with zero sensors, got ${state.deltaTC}", state.deltaTC.isNaN())
         assertTrue("Expected NaN ambientTempC with zero sensors, got ${state.ambientTempC}", state.ambientTempC.isNaN())
         assertTrue("Expected NaN batteryTempC with zero sensors, got ${state.batteryTempC}", state.batteryTempC.isNaN())
@@ -100,10 +101,20 @@ class ZeroSensorDriftScreenshotTest {
         app.sendStickyBroadcast(batteryIntent)
         Shadows.shadowOf(app.mainLooper).idle()
 
+        // In default standby (BATT OFF, AC OFF), HUD remains cleanly blank until user enables a channel
+        Thread.sleep(700)
+        val standby = vm.uiState.value
+        assertFalse("Expected BATT OFF on cold start standby", standby.thermalRcEnabled)
+        assertTrue("Expected NaN batteryTempC while BATT OFF", standby.batteryTempC.isNaN())
+        assertTrue("Expected NaN ambientTempC while standby", standby.ambientTempC.isNaN())
+
+        // Explicitly enable BATT ON and verify honest Thermal-RC convergence
+        vm.setThermalRcEnabled(true)
         Thread.sleep(1_200)
         captureScreenshot("B_01_static_battery.png", "B static-battery", vm)
 
         val state = vm.uiState.value
+        assertTrue(state.thermalRcEnabled)
         assertEquals(25.0, state.batteryTempC, 0.05)
         assertTrue("Expected finite ambientTempC from battery RC", state.ambientTempC.isFinite())
         assertTrue("Expected honest U_95 >= 1.35 C from battery RC alone, got ${state.uncertainty95C}", state.uncertainty95C >= 1.35)

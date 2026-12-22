@@ -187,4 +187,93 @@ class SensorFusionTest {
         // Uncalibrated battery-RC alone must not collapse U_95 below realistic ~1.35 C floor
         assertTrue("Expected honest battery-RC U_95 >= 1.35 C, got ${out.uncertainty95C}", out.uncertainty95C >= 1.35)
     }
+
+    @Test
+    fun fusion_windDetectionGatesAcousticStepAndInflatesUncertainty() {
+        val filter = SensorFusionFilter()
+        repeat(4) {
+            filter.update(
+                dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 0.1, isDualMicDifferential = true, windDetected = false
+            )
+        }
+        val calm = filter.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.2, isDualMicDifferential = true, windDetected = false
+        )
+        val windy = filter.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = +2.5, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.3, isDualMicDifferential = true, windDetected = true
+        )
+        assertFalse("Wind gust must gate acoustic update", windy.acousticActive)
+        assertEquals(calm.deltaTC, windy.deltaTC, 0.15)
+        assertTrue("Wind must inflate U_95 (${windy.uncertainty95C} > ${calm.uncertainty95C})", windy.uncertainty95C > calm.uncertainty95C + 0.5)
+        assertTrue("Wind must reduce confidence", windy.confidence0to100 < calm.confidence0to100)
+    }
+
+    @Test
+    fun fusion_dualMicLowersDriftUncertaintyAndReferenceAnchorRebasesCleanly() {
+        val monoFilter = SensorFusionFilter()
+        val dualFilter = SensorFusionFilter()
+
+        val monoOut = monoFilter.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 30.0, isDualMicDifferential = false
+        )
+        val dualOut = dualFilter.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 30.0, isDualMicDifferential = true
+        )
+        assertTrue("Dual-mic differential should have lower drift U_95 after 30 min", dualOut.uncertainty95C < monoOut.uncertainty95C)
+
+        dualFilter.anchorToReference(24.5)
+        val anchored = dualFilter.update(
+            dtSec = 0.5, rcAmbientC = 24.5, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.0, isDualMicDifferential = true, referenceAnchored = true
+        )
+        assertEquals(24.5, anchored.ambientEstimateC, 0.05)
+        assertEquals(0.0, anchored.deltaTC, 0.05)
+        assertTrue("Reference-anchored U_95 should be tighter than uncalibrated RC floor", anchored.uncertainty95C < 1.25)
+    }
+
+    @Test
+    fun fusion_autoThermalRcSeedCarriesAmbientForwardWithPureAcoustics() {
+        val filter = SensorFusionFilter()
+        filter.seedFromAutoThermalRc(seedTempC = 23.2, seedVarianceC2 = 1.44)
+
+        // First acoustic frame re-anchors cleanly at 23.2 C with BATT OFF (rcAmbientC = NaN)
+        val f0 = filter.update(
+            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = +0.5, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.0, isDualMicDifferential = true
+        )
+        assertTrue(f0.acousticActive)
+        assertFalse(f0.thermalRcActive)
+        assertEquals(23.2, f0.ambientEstimateC, 1e-4)
+        assertEquals(0.0, f0.deltaTC, 1e-4)
+
+        // Subsequent acoustic +0.6 C rise carries T_amb to 23.8 C with honest RC seed uncertainty
+        val f1 = filter.update(
+            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = +0.6, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.1, isDualMicDifferential = true
+        )
+        assertEquals(23.8, f1.ambientEstimateC, 1e-3)
+        assertEquals(0.6, f1.deltaTC, 1e-3)
+        assertTrue("Expected honest auto-seed U_95 >= 2.0 C, got ${f1.uncertainty95C}", f1.uncertainty95C >= 2.0)
+    }
 }
