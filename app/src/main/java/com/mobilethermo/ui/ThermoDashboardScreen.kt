@@ -1014,6 +1014,12 @@ private fun MetricStrip2x2(state: ThermoUiState) {
     } else {
         "--"
     }
+    val carrierLabel = when {
+        state.acousticStatus == AcousticInterferometerEngine.Status.LOCKED && state.windDetected -> "CARRIER · WIND"
+        state.acousticStatus == AcousticInterferometerEngine.Status.LOCKED &&
+            state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC -> "CARRIER · SNR · 2M"
+        else -> "CARRIER · SNR"
+    }
     val (carrierVal, carrierColor) = when (state.acousticStatus) {
         AcousticInterferometerEngine.Status.HEADPHONES_BLOCKED -> "HP LOCK" to ThermoColors.WarmingAmber
         AcousticInterferometerEngine.Status.PERMISSION_DENIED -> "NO MIC" to ThermoColors.WarmingCoral
@@ -1024,26 +1030,15 @@ private fun MetricStrip2x2(state: ThermoUiState) {
         AcousticInterferometerEngine.Status.IDLE -> "OFF" to ThermoColors.TextMuted
         AcousticInterferometerEngine.Status.LOCKED -> {
             val fKhz = state.carrierFreqHz / 1000.0
-            when {
-                state.windDetected -> {
-                    String.format(Locale.US, "WIND · %.1f kHz", fKhz) to ThermoColors.WarmingAmber
+            if (state.windDetected) {
+                String.format(Locale.US, "WIND · %.1f kHz", fKhz) to ThermoColors.WarmingAmber
+            } else {
+                val text = if (state.snrDb.isFinite()) {
+                    String.format(Locale.US, "%.1f kHz · %.0f dB", fKhz, state.snrDb)
+                } else {
+                    String.format(Locale.US, "%.1f kHz · --", fKhz)
                 }
-                state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC -> {
-                    val text = if (state.snrDb.isFinite()) {
-                        String.format(Locale.US, "2M · %.1f kHz · %.0f dB", fKhz, state.snrDb)
-                    } else {
-                        String.format(Locale.US, "2M · %.1f kHz · --", fKhz)
-                    }
-                    text to ThermoColors.TextPrimary
-                }
-                else -> {
-                    val text = if (state.snrDb.isFinite()) {
-                        String.format(Locale.US, "%.1f kHz · %.0f dB", fKhz, state.snrDb)
-                    } else {
-                        String.format(Locale.US, "%.1f kHz · --", fKhz)
-                    }
-                    text to ThermoColors.TextPrimary
-                }
+                text to ThermoColors.TextPrimary
             }
         }
     }
@@ -1065,7 +1060,7 @@ private fun MetricStrip2x2(state: ThermoUiState) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            MetricCell("CARRIER · SNR", carrierVal, Modifier.weight(1f), valueColor = carrierColor)
+            MetricCell(carrierLabel, carrierVal, Modifier.weight(1f), valueColor = carrierColor)
             MetricCell("IMU VAR", imuVal, Modifier.weight(1f))
         }
     }

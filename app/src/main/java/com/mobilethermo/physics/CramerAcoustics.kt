@@ -328,8 +328,15 @@ object StereoSweepAnalyzer {
 
         val sorted = bins.sortedBy { it.freqHz }
         val lockedBins = sorted.filter { it.effSnrDb.isFinite() && it.effSnrDb >= minSnrDb }
-        val separatedCount = lockedBins.count { it.stereoSeparated }
-        val stereoConfirmed = lockedBins.isNotEmpty() && (separatedCount * 2 >= lockedBins.size)
+        val usableStereoBins = if (lockedBins.isNotEmpty()) {
+            lockedBins
+        } else {
+            // If transient handling noise dipped effSnrDb briefly below lock during sweep,
+            // check moderate-SNR bins (>= 8 dB) before permanently downgrading a real stereo HAL.
+            sorted.filter { it.effSnrDb.isFinite() && it.effSnrDb >= 8.0 }
+        }
+        val separatedCount = usableStereoBins.count { it.stereoSeparated }
+        val stereoConfirmed = usableStereoBins.isNotEmpty() && (separatedCount * 2 >= usableStereoBins.size)
 
         // 1. Stepped-frequency group-delay estimation on contiguous uniform ~500 Hz pairs (e.g. 17.0..20.5 kHz)
         var sumCos = 0.0
@@ -417,8 +424,8 @@ object StereoSweepAnalyzer {
             meanStepRad > 0.0
         } else {
             // Fallback: far mic experiences higher spreading loss than near mic
-            val lMags = lockedBins.map { it.leftMag }.sorted()
-            val rMags = lockedBins.map { it.rightMag }.sorted()
+            val lMags = usableStereoBins.map { it.leftMag }.sorted()
+            val rMags = usableStereoBins.map { it.rightMag }.sorted()
             if (lMags.isNotEmpty() && rMags.isNotEmpty()) {
                 val medL = lMags[lMags.size / 2]
                 val medR = rMags[rMags.size / 2]

@@ -233,6 +233,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     private var loopJob: Job? = null
     @Volatile private var isForeground = false
     @Volatile private var thermalRcEnabled = false
+    @Volatile private var autoBattEnabledForCalibration = false
 
     fun onForeground() {
         if (isForeground) return
@@ -274,12 +275,17 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             if (driftCalibrator.isRunning) {
                 driftCalibrator.cancel()
             }
+            if (autoBattEnabledForCalibration) {
+                autoBattEnabledForCalibration = false
+                thermalRcEnabled = false
+            }
         }
         _uiState.update {
             it.copy(
                 acousticEnabled = false,
                 acousticActive = false,
                 acousticStatus = AcousticInterferometerEngine.Status.IDLE,
+                thermalRcEnabled = thermalRcEnabled,
                 isCalibrating = false,
                 activeCalibrationDepth = null,
                 calibrationRemainingSec = 0,
@@ -298,13 +304,13 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 lastTickElapsedMs = nowMs
 
                 val motion = motionEngine.reading.value
-                val useBatteryRc = thermalRcEnabled
+                var useBatteryRc = thermalRcEnabled
                 val thermal = thermalEngine.refresh(motion.regime)
                 val acoustic = acousticEngine.reading.value
                 val rcAmbForFusion = if (useBatteryRc) thermal.rcAmbientEstimateC else Double.NaN
                 val rcVarForFusion = if (useBatteryRc) thermal.rcVarianceC2 else Double.NaN
-                val battTempDisplay = if (useBatteryRc) thermal.batteryTempC else Double.NaN
-                val selfHeatDisplay = if (useBatteryRc) thermal.selfHeatPowerW else Double.NaN
+                var battTempDisplay = if (useBatteryRc) thermal.batteryTempC else Double.NaN
+                var selfHeatDisplay = if (useBatteryRc) thermal.selfHeatPowerW else Double.NaN
 
                 val refTemp = when {
                     thermal.hwAmbientTempC != null -> thermal.hwAmbientTempC
@@ -383,8 +389,17 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                             sampleValueC = sampleVal,
                             isStationary = isStill
                         )
-                        if (finished != null) {
-                            if (!useBatteryRc && thermal.rcAmbientEstimateC.isFinite()) {
+                        val soakEnded = !driftCalibrator.isRunning
+                        if (finished != null || soakEnded) {
+                            val restoreBattOff = autoBattEnabledForCalibration
+                            if (restoreBattOff) {
+                                autoBattEnabledForCalibration = false
+                                thermalRcEnabled = false
+                                useBatteryRc = false
+                                battTempDisplay = Double.NaN
+                                selfHeatDisplay = Double.NaN
+                            }
+                            if (restoreBattOff && thermal.rcAmbientEstimateC.isFinite()) {
                                 val seedVar = if (activeReferenceTempC.isFinite()) {
                                     minOf(thermal.rcVarianceC2, 0.56)
                                 } else {
@@ -550,11 +565,16 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             calibrationAnchorElapsedMs = nowMs
             if (driftCalibrator.isRunning) driftCalibrator.cancel()
             driftCalibrator.clearApplied()
+            if (autoBattEnabledForCalibration) {
+                autoBattEnabledForCalibration = false
+                thermalRcEnabled = false
+            }
         }
         synchronized(waveformBuffer) { waveformBuffer.clear() }
         _uiState.update { prev ->
             prev.copy(
                 selectedProfile = profile,
+                thermalRcEnabled = thermalRcEnabled,
                 isCalibrating = false,
                 activeCalibrationDepth = null,
                 calibrationRemainingSec = 0,
@@ -593,10 +613,16 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
 
     fun startCalibration(depth: CalibrationDepth) {
         val nowMs = SystemClock.elapsedRealtime()
-        // Auto-start AC during AUTO calibration so T_BATT equilibrates under the exact active
-        // acoustic/DSP thermal load and DriftCalibrator measures the live acoustic drift slope.
+        // Auto-start both AC (matched thermal load + acoustic drift learning) and BATT (live
+        // Thermal-RC equilibrium deconvolution) during AUTO calibration. If BATT was OFF before
+        // calibration, it automatically hands off the equilibrated T_AMB seed and switches back
+        // OFF once the soak finishes so pure dual-mic acoustics tracks changes without battery lag.
         val acousticRunningOrStarted = _uiState.value.acousticEnabled ||
             acousticEngine.start(sweepFirst = true)
+        if (!thermalRcEnabled) {
+            autoBattEnabledForCalibration = true
+            thermalRcEnabled = true
+        }
         synchronized(fusionLock) {
             fusionFilter.zeroDeltaT()
             startupSettled = true
@@ -614,6 +640,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update { prev ->
             prev.copy(
                 acousticEnabled = acousticRunningOrStarted || prev.acousticEnabled,
+                thermalRcEnabled = true,
                 isCalibrating = true,
                 activeCalibrationDepth = depth,
                 calibrationRemainingSec = depth.durationSec,
@@ -623,11 +650,26 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun cancelCalibration() {
-        synchronized(fusionLock) {
+        val restoredBattOff = synchronized(fusionLock) {
             driftCalibrator.cancel()
+            if (autoBattEnabledForCalibration) {
+                autoBattEnabledForCalibration = false
+                thermalRcEnabled = false
+                fusionFilter.reset()
+                lastAcousticDeltaC = Double.NaN
+                lastAcousticLocked = false
+                expectedAcousticZeroGen = acousticEngine.zeroBaseline()
+                true
+            } else {
+                false
+            }
         }
         _uiState.update { prev ->
             prev.copy(
+                thermalRcEnabled = if (restoredBattOff) false else prev.thermalRcEnabled,
+                thermalRcActive = if (restoredBattOff) false else prev.thermalRcActive,
+                batteryTempC = if (restoredBattOff) Double.NaN else prev.batteryTempC,
+                selfHeatPowerW = if (restoredBattOff) Double.NaN else prev.selfHeatPowerW,
                 isCalibrating = false,
                 activeCalibrationDepth = null,
                 calibrationRemainingSec = 0,
@@ -720,6 +762,10 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             .apply()
         synchronized(fusionLock) {
             driftCalibrator.clearApplied()
+            if (autoBattEnabledForCalibration) {
+                autoBattEnabledForCalibration = false
+                thermalRcEnabled = false
+            }
             if (!thermalRcEnabled) {
                 fusionFilter.reset()
                 lastAcousticDeltaC = Double.NaN
@@ -729,6 +775,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         }
         _uiState.update { prev ->
             prev.copy(
+                thermalRcEnabled = thermalRcEnabled,
                 isCalibrating = false,
                 activeCalibrationDepth = null,
                 calibrationRemainingSec = 0,
@@ -741,6 +788,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun setThermalRcEnabled(enabled: Boolean) {
+        autoBattEnabledForCalibration = false
         if (thermalRcEnabled == enabled) return
         thermalRcEnabled = enabled
         val nowMs = SystemClock.elapsedRealtime()

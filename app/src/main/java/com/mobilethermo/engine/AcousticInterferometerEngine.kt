@@ -615,6 +615,12 @@ class AcousticInterferometerEngine(private val context: Context) {
         val probeDemod = LockInDemodulator(sampleRateHz = sampleRateHz, carrierHz = 18_000.0)
         val stereoProbes = if (isStereoStream) ArrayList<StereoBinProbe>(SWEEP_FREQS_HZ.size) else null
 
+        // Cold-start warm-up (200 ms) so AudioTrack/AudioRecord HAL and 50 ms TX fade-in settle
+        // before probing the first bin (14.0 kHz) on initial AC ON.
+        activeFreqHz = SWEEP_FREQS_HZ[0]
+        readFullBlock(rec, rawBuf)
+        readFullBlock(rec, rawBuf)
+
         for (f in SWEEP_FREQS_HZ) {
             if (!running.get()) return
             activeFreqHz = f

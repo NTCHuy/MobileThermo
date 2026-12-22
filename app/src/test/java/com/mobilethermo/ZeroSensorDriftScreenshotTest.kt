@@ -120,5 +120,21 @@ class ZeroSensorDriftScreenshotTest {
         assertTrue("Expected honest U_95 >= 1.35 C from battery RC alone, got ${state.uncertainty95C}", state.uncertainty95C >= 1.35)
         assertTrue("Expected stable deltaTC near 0 on static battery, got ${state.deltaTC}", state.deltaTC.isFinite() && abs(state.deltaTC) < 0.25)
         assertFalse("Motion gate must fail closed with no IMU", state.isStationary)
+
+        // Verify AUTO calibration automatically turns BATT ON during soak and restores BATT OFF on cancel
+        vm.setThermalRcEnabled(false)
+        Thread.sleep(600)
+        assertFalse(vm.uiState.value.thermalRcEnabled)
+
+        vm.startCalibration(com.mobilethermo.physics.CalibrationDepth.MIN_1)
+        Thread.sleep(700)
+        val calState = vm.uiState.value
+        assertTrue("AUTO calibration must automatically turn BATT ON", calState.thermalRcEnabled)
+        assertTrue("AUTO calibration must display live T_BATT", calState.batteryTempC.isFinite())
+        assertTrue("AUTO calibration must display live T_AMB", calState.ambientTempC.isFinite())
+
+        vm.cancelCalibration()
+        Thread.sleep(600)
+        assertFalse("Cancelling AUTO calibration must restore BATT OFF", vm.uiState.value.thermalRcEnabled)
     }
 }
