@@ -16,6 +16,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import com.mobilethermo.physics.BatteryChargeState
 import com.mobilethermo.physics.BatteryCurrentNormalizer
+import com.mobilethermo.physics.BatteryEquilibriumTracker
+import com.mobilethermo.physics.BatteryStability
 import com.mobilethermo.physics.DeviceMotionRegime
 import com.mobilethermo.physics.ThermalRcKalmanEstimator
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,6 +44,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val isCharging: Boolean = false,
         val isAdpfThrottled: Boolean = false,
         val thermalHeadroomStatus: Int = 0,
+        val batteryStability: BatteryStability = BatteryStability.SETTLING,
+        val batterySlopeCPerMin: Double = Double.NaN,
         val hwAmbientTempC: Double? = null,
         val hwHumidityPercent: Double? = null,
         val hwPressureHpa: Double? = null,
@@ -61,6 +65,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     private val stateLock = Any()
     private val estimator = ThermalRcKalmanEstimator()
+    private val equilibriumTracker = BatteryEquilibriumTracker()
     private val _reading = MutableStateFlow(ThermalReading())
     val reading: StateFlow<ThermalReading> = _reading.asStateFlow()
 
@@ -113,6 +118,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     fun updateThermalProfile(rThKPerW: Double, tauSec: Double) {
         synchronized(stateLock) {
             estimator.configureThermalParameters(rThKPerW, tauSec)
+            equilibriumTracker.reset()
             lastSampleElapsedMs = 0L
         }
     }
@@ -224,6 +230,14 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                 )
             }
 
+            val stab = equilibriumTracker.update(
+                elapsedSec = nowMs / 1000.0,
+                tbC = snap.tempC,
+                isDischarging = !isCharging && chargeState != BatteryChargeState.CHARGING,
+                isStillFlat = motionRegime == DeviceMotionRegime.STATIONARY_FLAT,
+                isAdpfThrottled = adpfSoCSelfHeat
+            )
+
             val rawRcAmb = estimator.tAmbEstC
             val debiasedRcAmb = if (rawRcAmb.isFinite()) rawRcAmb - ambientBiasOffsetC else Double.NaN
             val r = ThermalReading(
@@ -237,6 +251,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                 isCharging = isCharging,
                 isAdpfThrottled = adpfSoCSelfHeat,
                 thermalHeadroomStatus = thermalStatus,
+                batteryStability = if (snap.tempC.isFinite()) stab.stability else BatteryStability.SETTLING,
+                batterySlopeCPerMin = if (stab.slopeCPerSec.isFinite()) stab.slopeCPerSec * 60.0 else Double.NaN,
                 hwAmbientTempC = hwAmbC,
                 hwHumidityPercent = hwRhPct,
                 hwPressureHpa = hwPressHpa,

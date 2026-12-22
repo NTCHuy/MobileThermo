@@ -40,12 +40,12 @@ class MainActivity : ComponentActivity() {
                 ThermoDashboardScreen(
                     state = uiState,
                     onToggleUnit = viewModel::toggleUnit,
+                    onToggleChirpBand = viewModel::toggleChirpBand,
                     onZero = viewModel::zeroCalibrate,
                     onSweep = viewModel::triggerCarrierSweep,
                     onAcousticToggle = viewModel::setAcousticEnabled,
                     onThermalRcToggle = viewModel::setThermalRcEnabled,
                     onAcousticDenied = viewModel::onAcousticPermissionDenied,
-                    onStartCalibration = viewModel::startCalibration,
                     onCancelCalibration = viewModel::cancelCalibration,
                     onClearCalibration = viewModel::clearCalibration,
                     onApplyReferenceTemp = viewModel::applyReferenceTemperature,

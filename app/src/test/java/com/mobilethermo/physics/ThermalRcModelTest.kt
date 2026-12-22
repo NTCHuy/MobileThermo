@@ -150,4 +150,37 @@ class ThermalRcModelTest {
         val handInit = estHand.update(30.0, 1.0, 0.5, false, DeviceMotionRegime.HELD_IN_HAND)
         assertEquals("HELD_IN_HAND must not artificially shrink R_th", flatInit, handInit, 1e-6)
     }
+
+    @Test
+    fun batteryEquilibriumTracker_locksOnlyWhenFlatStillAndDischarging() {
+        val tracker = BatteryEquilibriumTracker()
+        var t = 0.0
+
+        // 1. Rapidly cooling battery (-0.01 C/s = -0.6 C/min) -> stays SETTLING
+        var res = tracker.update(t, 34.0, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
+        repeat(60) {
+            t += 0.5
+            res = tracker.update(t, 34.0 - 0.01 * t, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
+        }
+        assertEquals(BatteryStability.SETTLING, res.stability)
+
+        // 2. Flat temperature while charging -> stays SETTLING
+        repeat(80) {
+            t += 0.5
+            res = tracker.update(t, 31.0, isDischarging = false, isStillFlat = true, isAdpfThrottled = false)
+        }
+        assertEquals(BatteryStability.SETTLING, res.stability)
+
+        // 3. Flat temperature while discharging & stationary flat for >= 35 s -> transitions to LOCKED
+        repeat(80) {
+            t += 0.5
+            res = tracker.update(t, 31.0, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
+        }
+        assertEquals("Expected LOCKED after sustained flat discharging stillness", BatteryStability.LOCKED, res.stability)
+
+        // 4. Phone picked up (not flat) -> immediately drops back to SETTLING
+        t += 0.5
+        res = tracker.update(t, 31.0, isDischarging = true, isStillFlat = false, isAdpfThrottled = false)
+        assertEquals(BatteryStability.SETTLING, res.stability)
+    }
 }

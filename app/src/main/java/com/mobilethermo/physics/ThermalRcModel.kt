@@ -8,6 +8,130 @@ enum class BatteryChargeState { DISCHARGING, CHARGING, FULL, UNKNOWN }
 
 enum class DeviceMotionRegime { STATIONARY_FLAT, HELD_IN_HAND, IN_MOTION }
 
+enum class BatteryStability { OFF, SETTLING, LOCKED }
+
+/**
+ * Pure-Kotlin sliding-window OLS slope tracker determining when T_batt has thermally flattened
+ * while discharging and stationary (SETTLE -> LOCKED) so the user knows at a glance when the
+ * battery Thermal-RC baseline is equilibrated and trustworthy.
+ */
+class BatteryEquilibriumTracker(
+    private val windowSec: Double = 60.0,
+    private val minSpanSec: Double = 20.0,
+    private val lockSlopeMaxCPerSec: Double = 0.0025, // <= 0.15 C/min
+    private val unlockSlopeCPerSec: Double = 0.0040,  // > 0.24 C/min breaks lock
+    private val flatDwellSec: Double = 10.0
+) {
+    data class StabilityResult(
+        val stability: BatteryStability,
+        val slopeCPerSec: Double
+    )
+
+    private val capacity = 160
+    private val times = DoubleArray(capacity)
+    private val temps = DoubleArray(capacity)
+    private var head = 0
+    private var count = 0
+    private var locked = false
+    private var flatSinceSec = Double.NaN
+
+    fun reset() {
+        head = 0
+        count = 0
+        locked = false
+        flatSinceSec = Double.NaN
+    }
+
+    fun update(
+        elapsedSec: Double,
+        tbC: Double,
+        isDischarging: Boolean,
+        isStillFlat: Boolean,
+        isAdpfThrottled: Boolean
+    ): StabilityResult {
+        if (!elapsedSec.isFinite() || !tbC.isFinite()) {
+            locked = false
+            flatSinceSec = Double.NaN
+            return StabilityResult(BatteryStability.SETTLING, Double.NaN)
+        }
+
+        // Append into ring buffer
+        val writeIdx = (head + count) % capacity
+        if (count == capacity) {
+            head = (head + 1) % capacity
+        } else {
+            count++
+        }
+        times[writeIdx] = elapsedSec
+        temps[writeIdx] = tbC
+
+        // Evict samples older than windowSec
+        val cutoff = elapsedSec - windowSec
+        while (count > 2 && times[head] < cutoff) {
+            head = (head + 1) % capacity
+            count--
+        }
+
+        val oldestT = times[head]
+        val span = elapsedSec - oldestT
+        val slope = computeOlsSlope(oldestT)
+
+        if (!isDischarging || !isStillFlat || isAdpfThrottled) {
+            locked = false
+            flatSinceSec = Double.NaN
+            return StabilityResult(BatteryStability.SETTLING, slope)
+        }
+
+        if (span >= minSpanSec && count >= 6 && slope.isFinite()) {
+            val absSlope = abs(slope)
+            if (!locked) {
+                if (absSlope <= lockSlopeMaxCPerSec) {
+                    if (flatSinceSec.isNaN()) {
+                        flatSinceSec = elapsedSec
+                    } else if ((elapsedSec - flatSinceSec) >= flatDwellSec) {
+                        locked = true
+                    }
+                } else {
+                    flatSinceSec = Double.NaN
+                }
+            } else if (absSlope > unlockSlopeCPerSec) {
+                locked = false
+                flatSinceSec = Double.NaN
+            }
+        } else {
+            locked = false
+            flatSinceSec = Double.NaN
+        }
+
+        val state = if (locked) BatteryStability.LOCKED else BatteryStability.SETTLING
+        return StabilityResult(state, slope)
+    }
+
+    private fun computeOlsSlope(t0: Double): Double {
+        if (count < 4) return Double.NaN
+        var sumT = 0.0
+        var sumY = 0.0
+        var sumTT = 0.0
+        var sumTY = 0.0
+        for (i in 0 until count) {
+            val idx = (head + i) % capacity
+            val t = times[idx] - t0
+            val y = temps[idx]
+            sumT += t
+            sumY += y
+            sumTT += t * t
+            sumTY += t * y
+        }
+        val n = count.toDouble()
+        val meanT = sumT / n
+        val meanY = sumY / n
+        val sTT = sumTT - n * meanT * meanT
+        if (sTT <= 1.0) return Double.NaN
+        val sTY = sumTY - n * meanT * meanY
+        return sTY / sTT
+    }
+}
+
 /**
  * Normalizes Android BATTERY_PROPERTY_CURRENT_NOW across OEM sign and unit quirks.
  * AOSP specifies microamps (uA) on API 21+, while a small set of legacy OEMs report milliamps (mA).
@@ -289,20 +413,25 @@ class SensorFusionFilter {
         minutesSinceCal: Double,
         isDualMicDifferential: Boolean = false,
         windDetected: Boolean = false,
-        referenceAnchored: Boolean = false
+        referenceAnchored: Boolean = false,
+        acousticAbsoluteC: Double = Double.NaN,
+        acousticAbsVarianceC2: Double = 0.36
     ): FusionOutput {
         val dt = if (dtSec.isFinite()) dtSec.coerceIn(0.05, 60.0) else 0.5
         val rcValid = rcAmbientC.isFinite()
         val hwValid = hwAmbientC != null && hwAmbientC.isFinite()
+        val minAcousticSnr = if (isDualMicDifferential) 10.0 else 14.0
         val acousticUsable = acousticGateOpen &&
             !windDetected &&
             acousticDeltaStepC.isFinite() &&
             acousticSnrDb.isFinite() &&
-            acousticSnrDb >= 14.0
+            acousticSnrDb >= minAcousticSnr
+        val acAbsValid = acousticUsable && acousticAbsoluteC.isFinite() && acousticAbsoluteC in -25.0..60.0
 
         if (!initialized) {
             val seed = when {
                 hwValid -> hwAmbientC!!
+                acAbsValid -> acousticAbsoluteC
                 rcValid -> rcAmbientC
                 else -> Double.NaN
             }
@@ -310,7 +439,12 @@ class SensorFusionFilter {
                 fusedAmbC = seed
                 baselineAmbC = seed
                 val safeRcVar = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.25, 9.0) else 4.0
-                pAmb = if (hwValid) 0.25 else safeRcVar
+                val safeAcAbsVar = if (acousticAbsVarianceC2.isFinite()) acousticAbsVarianceC2.coerceIn(0.16, 4.0) else 0.36
+                pAmb = when {
+                    hwValid -> 0.25
+                    acAbsValid -> safeAcAbsVar
+                    else -> safeRcVar
+                }
                 initialized = true
             }
         }
@@ -378,18 +512,33 @@ class SensorFusionFilter {
         }
         wasAcousticActive = acousticUsable
 
-        // 2. Slow Thermal-RC measurement update (scaled by 10 s correlation time to prevent 2 Hz covariance collapse)
+        // 2. Direct calibrated FMCW absolute acoustic T_amb update (high authority when stationary)
+        if (acAbsValid) {
+            val baseAcVar = if (acousticAbsVarianceC2.isFinite()) acousticAbsVarianceC2.coerceIn(0.16, 4.0) else 0.36
+            val rAcAbs = baseAcVar * (2.5 / dt).coerceAtLeast(1.0)
+            val k = pAmb / (pAmb + rAcAbs)
+            fusedAmbC += k * (acousticAbsoluteC - fusedAmbC)
+            val absFloor = baseAcVar.coerceIn(0.16, 0.49)
+            pAmb = ((1.0 - k) * pAmb).coerceAtLeast(absFloor)
+        }
+
+        // 3. Slow Thermal-RC measurement update (scaled by 10 s correlation time to prevent 2 Hz covariance collapse)
         if (rcValid) {
             val rRc = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.56, 16.0) else 4.0
             val corrScale = (10.0 / dt).coerceAtLeast(1.0)
-            val effectiveR = rRc * corrScale * (1.0 + 19.0 * acousticBlend)
+            val acousticTrustScale = if (acAbsValid) 40.0 else (1.0 + 19.0 * acousticBlend)
+            val effectiveR = rRc * corrScale * acousticTrustScale
             val k = pAmb / (pAmb + effectiveR)
             fusedAmbC += k * (rcAmbientC - fusedAmbC)
-            val rcFloor = if (referenceAnchored) 0.25 else 0.49 // 0.50 K calibrated vs 0.70 K uncalibrated 1-sigma floor
+            val rcFloor = when {
+                acAbsValid -> 0.16
+                referenceAnchored -> 0.25
+                else -> 0.49
+            }
             pAmb = ((1.0 - k) * pAmb).coerceAtLeast(rcFloor)
         }
 
-        // 3. Optional Hardware Ambient Thermistor anchor (scaled by 2 s correlation time)
+        // 4. Optional Hardware Ambient Thermistor anchor (scaled by 2 s correlation time)
         if (hwValid) {
             val rHw = 0.16 * (2.0 / dt).coerceAtLeast(1.0) // ~0.4 K 1-sigma typical MEMS ambient sensor
             val k = pAmb / (pAmb + rHw)
@@ -398,14 +547,14 @@ class SensorFusionFilter {
         }
 
         // Honest RSS 95% expanded uncertainty
-        val sigmaChg = if (isCharging) 0.90 else 0.0
+        val sigmaChg = if (isCharging && !acAbsValid) 0.90 else 0.0
         val sigmaHand = when (motionRegime) {
             DeviceMotionRegime.STATIONARY_FLAT -> 0.0
-            DeviceMotionRegime.HELD_IN_HAND -> 0.85
+            DeviceMotionRegime.HELD_IN_HAND -> if (acAbsValid) 0.35 else 0.85
             DeviceMotionRegime.IN_MOTION -> 0.60
         }
         val sigmaWind = if (windDetected) 1.20 else 0.0
-        val sigmaCal = if (acousticUsable) {
+        val sigmaCal = if (acousticUsable && !acAbsValid) {
             val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
             if (isDualMicDifferential) {
                 (0.006 * safeMin).coerceAtMost(0.35)
@@ -426,10 +575,10 @@ class SensorFusionFilter {
 
         // Calibrated 0..100 confidence score mapped from uncertainty and active channels
         var conf = (100.0 - u95 * 14.0).toInt()
-        if (acousticUsable) conf += if (isDualMicDifferential) 16 else 12
+        if (acousticUsable) conf += if (acAbsValid) 20 else if (isDualMicDifferential) 16 else 12
         if (hwValid) conf += 10
         if (referenceAnchored) conf += 6
-        if (isCharging) conf -= 18
+        if (isCharging && !acAbsValid) conf -= 18
         if (motionRegime != DeviceMotionRegime.STATIONARY_FLAT) conf -= 15
         if (windDetected) conf -= 20
         conf = conf.coerceIn(5, 98)

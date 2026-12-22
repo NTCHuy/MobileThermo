@@ -276,4 +276,29 @@ class SensorFusionTest {
         assertEquals(0.6, f1.deltaTC, 1e-3)
         assertTrue("Expected honest auto-seed U_95 >= 2.0 C, got ${f1.uncertainty95C}", f1.uncertainty95C >= 2.0)
     }
+
+    @Test
+    fun fusion_calibratedFmcwAbsoluteTempAnchorsAmbientEvenWhileChargingOrBattOff() {
+        val filter = SensorFusionFilter()
+        // BATT OFF (rcAmbientC = NaN) + charging = true, calibrated WIDE FMCW outputs 21.4 C
+        var out = filter.update(
+            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 5.0, isDualMicDifferential = true,
+            acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36
+        )
+        repeat(6) {
+            out = filter.update(
+                dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 5.5, isDualMicDifferential = true,
+                acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36
+            )
+        }
+        assertTrue(out.acousticActive)
+        assertEquals(21.4, out.ambientEstimateC, 0.15)
+        assertTrue("Calibrated FMCW should maintain tight U_95 <= 1.25 C even while charging, got ${out.uncertainty95C}", out.uncertainty95C <= 1.25)
+    }
 }

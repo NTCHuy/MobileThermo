@@ -1,0 +1,967 @@
+package com.mobilethermo.physics
+
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Acoustic chirp operating mode for dual-mic FMCW sensing.
+ * - [SILENT]: Near-ultrasonic 14.0-20.5 kHz linear chirp (inaudible; isolates direct air-borne
+ *   path from 0 Hz structure-borne leakage and distant room echoes).
+ * - [WIDE]: Phase-whitened 1.0-21.0 kHz chirp (soft low-SPL white noise; 1.7 cm multipath
+ *   resolution, brother-peak MAP multipath rejection, and highest absolute temperature accuracy).
+ */
+enum class ChirpBand(
+    val fMinHz: Double,
+    val fMaxHz: Double,
+    val phaseWhitened: Boolean
+) {
+    SILENT(fMinHz = 14_000.0, fMaxHz = 20_500.0, phaseWhitened = false),
+    WIDE(fMinHz = 1_000.0, fMaxHz = 21_000.0, phaseWhitened = true);
+
+    val bandwidthHz: Double get() = fMaxHz - fMinHz
+    val centerFreqHz: Double get() = 0.5 * (fMinHz + fMaxHz)
+}
+
+/**
+ * Pure-Kotlin, allocation-free iterative Radix-2 Cooley-Tukey FFT/IFFT.
+ */
+object Radix2Fft {
+
+    fun nextPow2(n: Int): Int {
+        var p = 1
+        while (p < n) p = p shl 1
+        return p
+    }
+
+    /** In-place complex FFT (inverse = false) or IFFT scaled by 1/N (inverse = true). */
+    fun transform(re: DoubleArray, im: DoubleArray, inverse: Boolean = false) {
+        val n = re.size
+        require(n > 0 && (n and (n - 1)) == 0) { "FFT size must be a power of 2, got $n" }
+
+        // Bit-reversal permutation
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+
+        val sign = if (inverse) 1.0 else -1.0
+        var len = 2
+        while (len <= n) {
+            val half = len shr 1
+            val ang = sign * 2.0 * PI / len
+            val wStepRe = cos(ang)
+            val wStepIm = sin(ang)
+            var i = 0
+            while (i < n) {
+                var wRe = 1.0
+                var wIm = 0.0
+                for (k in 0 until half) {
+                    val idx1 = i + k
+                    val idx2 = idx1 + half
+                    val uRe = re[idx1]
+                    val uIm = im[idx1]
+                    val vRe = re[idx2] * wRe - im[idx2] * wIm
+                    val vIm = re[idx2] * wIm + im[idx2] * wRe
+                    re[idx1] = uRe + vRe
+                    im[idx1] = uIm + vIm
+                    re[idx2] = uRe - vRe
+                    im[idx2] = uIm - vIm
+                    val nextWRe = wRe * wStepRe - wIm * wStepIm
+                    wIm = wRe * wStepIm + wIm * wStepRe
+                    wRe = nextWRe
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+
+        if (inverse) {
+            val invN = 1.0 / n
+            for (i in 0 until n) {
+                re[i] *= invN
+                im[i] *= invN
+            }
+        }
+    }
+}
+
+/**
+ * Clean-room pure-Kotlin AcuTe+ dual-mic FMCW chirp processor.
+ *
+ * Pipeline per 100 ms chirp frame:
+ * 1. Stereo channel independence check & incoherent low-frequency (<160 Hz) wind buffeting detection.
+ * 2. Fast FFT matched-filter chirp boundary alignment (extracts contiguous N-sample chirp + subsample offset).
+ * 3. Frequency-domain de-whitening (for WIDE phase-whitened mode), regularized reciprocal channel
+ *    equalization H'(f) = gamma / (|H(f)| + c_delta * gamma), and analytic Hilbert conversion.
+ * 4. Sub-window impulsive interference gating & out-of-band noise floor estimation.
+ * 5. Cross-channel analytic mixing (s_L * s_R*) with Hann windowing.
+ * 6. Bidirectional Zoom-DFT across physical beat-frequency window (auto-detecting FAR vs NEAR mic
+ *    polarity), multi-frame power-spectrum averaging, brother-peak MAP multipath selection (WIDE mode),
+ *    log-parabolic sub-bin frequency refinement, and midpoint isolated-peak phase tracking.
+ * 7. Direct Cramer (1993) moist-air speed-of-sound inversion for absolute T_amb when d_STMDD is calibrated.
+ */
+class FmcwChirpProcessor(
+    val sampleRateHz: Int = 48_000,
+    val band: ChirpBand = ChirpBand.SILENT,
+    val frameSamples: Int = 4096,
+    private val minSnrDb: Double = 10.0
+) {
+    init {
+        require(frameSamples >= 512 && (frameSamples and (frameSamples - 1)) == 0) {
+            "frameSamples must be a power of 2 >= 512, got $frameSamples"
+        }
+    }
+
+    val durationSec: Double = frameSamples.toDouble() / sampleRateHz
+    data class FmcwFrameResult(
+        val beatFreqHz: Double,
+        val smoothedBeatFreqHz: Double,
+        val snrDb: Double,
+        val isLocked: Boolean,
+        val stereoSeparated: Boolean,
+        val rightIsFar: Boolean,
+        val deltaPhaseFromZeroRad: Double,
+        val windDetected: Boolean,
+        val windScore: Double,
+        val zeroGen: Int,
+        val absoluteTempC: Double = Double.NaN
+    )
+
+    companion object {
+        private const val TWO_PI = 2.0 * PI
+        private const val STEREO_MIN_REL_DIFF = 0.03
+        private const val WIND_SUBFRAMES = 32
+        private const val WIND_RMS_THRESHOLD = 0.025
+        private const val WIND_MAX_COHERENCE = 0.45
+        private const val EQ_REG_DELTA = 0.15
+        private const val POWER_SPEC_EMA_ALPHA = 0.25
+        private const val BEAT_FREQ_EMA_ALPHA = 0.22
+        private const val MAX_PHASE_STEP_RAD = 1.6
+        private const val NOISE_PROBE_COUNT = 16
+        private const val EQ_SMOOTH_HALF_BINS = 16
+    }
+
+    private val fftLen: Int = frameSamples
+    private val syncFftLen: Int = frameSamples * 2
+
+    // Precomputed normalized TX waveform (Tukey-tapered linear chirp or phase-whitened noise)
+    val txWaveform: DoubleArray
+
+    // Frequency-domain conjugate whitening sequence (unit magnitude) & sync reference spectrum
+    private val dewhitenRe: DoubleArray
+    private val dewhitenIm: DoubleArray
+    private val syncRefConjRe: DoubleArray
+    private val syncRefConjIm: DoubleArray
+
+    // Window & passband bounds
+    private val hannWindow: DoubleArray
+    private val minPassBin: Int
+    private val maxPassBin: Int
+
+    // Pre-allocated work buffers (zero per-frame GC churn on audio RX thread)
+    private val syncRe = DoubleArray(syncFftLen)
+    private val syncIm = DoubleArray(syncFftLen)
+    private val fftLRe = DoubleArray(fftLen)
+    private val fftLIm = DoubleArray(fftLen)
+    private val fftRRe = DoubleArray(fftLen)
+    private val fftRIm = DoubleArray(fftLen)
+    private val mixRe = DoubleArray(frameSamples)
+    private val mixIm = DoubleArray(frameSamples)
+    private val channelMagEma = DoubleArray(fftLen / 2 + 1)
+    private val channelMagSmooth = DoubleArray(fftLen / 2 + 1)
+    private var channelMagInit = false
+
+    // Wind detector scratch buffers
+    private val windSubMeanL = DoubleArray(WIND_SUBFRAMES)
+    private val windSubMeanR = DoubleArray(WIND_SUBFRAMES)
+
+    // Zoom-DFT search grid covering physical smartphone STMDD range [0.04..0.24 m]
+    // Plus brother-peak headroom up to ~215 Hz (WIDE) or ~78 Hz (SILENT)
+    private val zoomStepHz: Double = if (band == ChirpBand.WIDE) 0.50 else 0.25
+    private val zoomMinHz: Double = if (band == ChirpBand.WIDE) 16.0 else 6.0
+    private val zoomMaxHz: Double = if (band == ChirpBand.WIDE) 215.0 else 78.0
+    private val zoomCount: Int = (((zoomMaxHz - zoomMinHz) / zoomStepHz).toInt() + 1).coerceAtLeast(32)
+    private val avgPosPower = DoubleArray(zoomCount)
+    private val avgNegPower = DoubleArray(zoomCount)
+    private val noiseProbeFreqs = DoubleArray(NOISE_PROBE_COUNT) { idx ->
+        if (band == ChirpBand.WIDE) 440.0 + idx * 40.0 else 160.0 + idx * 20.0
+    }
+    private val avgPosNoiseProbe = DoubleArray(NOISE_PROBE_COUNT)
+    private val avgNegNoiseProbe = DoubleArray(NOISE_PROBE_COUNT)
+    private val noiseSortScratch = DoubleArray(NOISE_PROBE_COUNT)
+    private var specAvgInit = false
+    private val curPosRe = DoubleArray(zoomCount)
+    private val curPosIm = DoubleArray(zoomCount)
+    private val curNegRe = DoubleArray(zoomCount)
+    private val curNegIm = DoubleArray(zoomCount)
+
+    // Polarity & tracking state
+    private var polarityScore = 0.0 // >0 means rightIsFar, <0 means leftIsFar
+    private var smoothedBeatHz = Double.NaN
+    private var hasLastPhase = false
+    private var lastWrappedPhase = 0.0
+    private var unwrappedPhase = 0.0
+    private var zeroBaselinePhase = Double.NaN
+    private val pendingZeroGen = AtomicInteger(0)
+    private var appliedZeroGen = 0
+
+    // Pre-allocated sliding 2*N stereo ring buffer for contiguous chirp extraction
+    private val ringL = DoubleArray(frameSamples * 2)
+    private val ringR = DoubleArray(frameSamples * 2)
+    private val alignedL = DoubleArray(frameSamples)
+    private val alignedR = DoubleArray(frameSamples)
+    private var ringPrimed = false
+
+    init {
+        hannWindow = DoubleArray(frameSamples) { k ->
+            0.5 * (1.0 - cos(TWO_PI * k / (frameSamples - 1).coerceAtLeast(1)))
+        }
+        val binHz = sampleRateHz.toDouble() / fftLen
+        minPassBin = (band.fMinHz / binHz).toInt().coerceIn(1, fftLen / 2 - 2)
+        maxPassBin = (band.fMaxHz / binHz).toInt().coerceIn(minPassBin + 1, fftLen / 2 - 1)
+
+        // Generate base Tukey-tapered linear up-chirp
+        val baseChirp = DoubleArray(frameSamples)
+        val chirpRate = band.bandwidthHz / durationSec
+        val taperSamples = (frameSamples * 0.04).toInt().coerceAtLeast(8) // 4 ms edge taper
+        for (n in 0 until frameSamples) {
+            val t = n.toDouble() / sampleRateHz
+            val win = when {
+                n < taperSamples -> 0.5 * (1.0 - cos(PI * n / taperSamples))
+                n >= frameSamples - taperSamples -> 0.5 * (1.0 - cos(PI * (frameSamples - 1 - n) / taperSamples))
+                else -> 1.0
+            }
+            val phi = TWO_PI * band.fMinHz * t + PI * chirpRate * t * t
+            baseChirp[n] = sin(phi) * win
+        }
+
+        dewhitenRe = DoubleArray(fftLen) { 1.0 }
+        dewhitenIm = DoubleArray(fftLen) { 0.0 }
+
+        txWaveform = if (band.phaseWhitened) {
+            buildPhaseWhitenedChirp(baseChirp, dewhitenRe, dewhitenIm)
+        } else {
+            baseChirp
+        }
+
+        // Precompute conjugate FFT of txWaveform for O(N log N) matched-filter frame sync
+        syncRefConjRe = DoubleArray(syncFftLen)
+        syncRefConjIm = DoubleArray(syncFftLen)
+        for (i in 0 until frameSamples) {
+            syncRefConjRe[i] = txWaveform[i]
+        }
+        Radix2Fft.transform(syncRefConjRe, syncRefConjIm, inverse = false)
+        for (i in 0 until syncFftLen) {
+            syncRefConjIm[i] = -syncRefConjIm[i]
+        }
+    }
+
+    /**
+     * Multiply chirp spectrum by a deterministic Hermitian-symmetric unit-magnitude pseudorandom
+     * phase sequence so TX sounds like gentle white noise, storing the conjugate sequence in
+     * [conjRe]/[conjIm] for lossless RX chirp recovery.
+     */
+    private fun buildPhaseWhitenedChirp(
+        baseChirp: DoubleArray,
+        conjRe: DoubleArray,
+        conjIm: DoubleArray
+    ): DoubleArray {
+        val re = DoubleArray(fftLen)
+        val im = DoubleArray(fftLen)
+        for (i in 0 until frameSamples) re[i] = baseChirp[i]
+        Radix2Fft.transform(re, im, inverse = false)
+
+        // Deterministic LCG phase sequence (fixed seed -> reproducible across runs/tests)
+        var seed = 0x5EED1234L
+        val half = fftLen / 2
+        for (k in 1 until half) {
+            seed = (seed * 6364136223846793005L + 1442695040888963407L)
+            val u = ((seed ushr 16) and 0xFFFFFFL).toDouble() / 0x1000000L.toDouble()
+            val theta = TWO_PI * u
+            val c = cos(theta)
+            val s = sin(theta)
+            // Apply e^{+j theta} on positive freq k and e^{-j theta} on mirror fftLen - k
+            val rk = re[k]; val ik = im[k]
+            re[k] = rk * c - ik * s
+            im[k] = rk * s + ik * c
+
+            val mk = fftLen - k
+            val rmk = re[mk]; val imk = im[mk]
+            re[mk] = rmk * c + imk * s
+            im[mk] = imk * c - rmk * s
+
+            // Store conjugate e^{-j theta} for RX de-whitening
+            conjRe[k] = c
+            conjIm[k] = -s
+            conjRe[mk] = c
+            conjIm[mk] = s
+        }
+        Radix2Fft.transform(re, im, inverse = true)
+
+        // fftLen == frameSamples (exact power-of-2 circular DFT): periodic wrap is already smooth,
+        // so scalar-only normalization preserves 100% lossless RX spectral de-whitening.
+        val out = DoubleArray(frameSamples)
+        var maxAbs = 1e-9
+        for (n in 0 until frameSamples) {
+            val v = re[n]
+            out[n] = v
+            val a = abs(v)
+            if (a > maxAbs) maxAbs = a
+        }
+        val invMax = 1.0 / maxAbs
+        for (n in 0 until frameSamples) out[n] *= invMax
+        return out
+    }
+
+    fun zeroBaseline(): Int = pendingZeroGen.incrementAndGet()
+
+    fun reset() {
+        channelMagInit = false
+        channelMagEma.fill(0.0)
+        specAvgInit = false
+        avgPosPower.fill(0.0)
+        avgNegPower.fill(0.0)
+        avgPosNoiseProbe.fill(0.0)
+        avgNegNoiseProbe.fill(0.0)
+        polarityScore = 0.0
+        smoothedBeatHz = Double.NaN
+        hasLastPhase = false
+        lastWrappedPhase = 0.0
+        unwrappedPhase = 0.0
+        zeroBaselinePhase = Double.NaN
+        appliedZeroGen = pendingZeroGen.get()
+        ringPrimed = false
+    }
+
+    /**
+     * Push one interleaved stereo 16-bit PCM block of [frameSamples] stereo frames into the
+     * sliding 2*N ring buffer and process the aligned FMCW chirp.
+     */
+    fun pushStereoPcm16(
+        interleavedPcm: ShortArray,
+        sampleCount: Int = interleavedPcm.size,
+        nominalPathLengthM: Double = 0.14,
+        calibratedPathLengthM: Double = Double.NaN,
+        refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C,
+        rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION,
+        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
+    ): FmcwFrameResult {
+        val frames = (sampleCount.coerceAtMost(interleavedPcm.size)) / 2
+        if (frames < frameSamples) {
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = false, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = 0.0, windDetected = false, windScore = 0.0,
+                zeroGen = appliedZeroGen
+            )
+        }
+        // Shift second half to first half, append new N frames
+        System.arraycopy(ringL, frameSamples, ringL, 0, frameSamples)
+        System.arraycopy(ringR, frameSamples, ringR, 0, frameSamples)
+        for (i in 0 until frameSamples) {
+            val base = i * 2
+            ringL[frameSamples + i] = interleavedPcm[base].toDouble() / 32768.0
+            ringR[frameSamples + i] = interleavedPcm[base + 1].toDouble() / 32768.0
+        }
+        if (!ringPrimed) {
+            ringPrimed = true
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = true, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = 0.0, windDetected = false, windScore = 0.0,
+                zeroGen = appliedZeroGen
+            )
+        }
+        return processAlignedPairFromRing(
+            nominalPathLengthM = nominalPathLengthM,
+            calibratedPathLengthM = calibratedPathLengthM,
+            refTempC = refTempC,
+            rhFraction = rhFraction,
+            pressurePa = pressurePa
+        )
+    }
+
+    /**
+     * Push one normalized stereo block (L & R of length [frameSamples]) directly for JVM testing.
+     */
+    fun pushStereoBlock(
+        left: DoubleArray,
+        right: DoubleArray,
+        nominalPathLengthM: Double = 0.14,
+        calibratedPathLengthM: Double = Double.NaN,
+        refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C,
+        rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION,
+        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
+    ): FmcwFrameResult {
+        if (left.size < frameSamples || right.size < frameSamples) {
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = false, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = 0.0, windDetected = false, windScore = 0.0,
+                zeroGen = appliedZeroGen
+            )
+        }
+        System.arraycopy(ringL, frameSamples, ringL, 0, frameSamples)
+        System.arraycopy(ringR, frameSamples, ringR, 0, frameSamples)
+        System.arraycopy(left, 0, ringL, frameSamples, frameSamples)
+        System.arraycopy(right, 0, ringR, frameSamples, frameSamples)
+        if (!ringPrimed) {
+            ringPrimed = true
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = true, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = 0.0, windDetected = false, windScore = 0.0,
+                zeroGen = appliedZeroGen
+            )
+        }
+        return processAlignedPairFromRing(
+            nominalPathLengthM = nominalPathLengthM,
+            calibratedPathLengthM = calibratedPathLengthM,
+            refTempC = refTempC,
+            rhFraction = rhFraction,
+            pressurePa = pressurePa
+        )
+    }
+
+    /**
+     * Core AcuTe+ FMCW processing on the 2*N stereo ring buffer.
+     */
+    private fun processAlignedPairFromRing(
+        nominalPathLengthM: Double,
+        calibratedPathLengthM: Double,
+        refTempC: Double,
+        rhFraction: Double,
+        pressurePa: Double
+    ): FmcwFrameResult {
+        // 1. Check stereo channel separation & incoherent wind on newest N samples
+        var sumDiffSq = 0.0
+        var sumEnergy = 0.0
+        var sumEnergyL = 0.0
+        var sumEnergyR = 0.0
+        for (i in 0 until frameSamples) {
+            val l = ringL[frameSamples + i]
+            val r = ringR[frameSamples + i]
+            val d = l - r
+            sumDiffSq += d * d
+            sumEnergyL += l * l
+            sumEnergyR += r * r
+            sumEnergy += l * l + r * r
+        }
+        val relDiff = if (sumEnergy > 1e-12) sqrt(2.0 * sumDiffSq / sumEnergy) else 0.0
+        val stereoSeparated = sumEnergy > 1e-10 && relDiff > STEREO_MIN_REL_DIFF
+        val (windDetected, windScore) = detectIncoherentWind(stereoSeparated)
+
+        if (!stereoSeparated) {
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = false, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase),
+                windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen
+            )
+        }
+
+        // 2. Fast O(N log N) matched-filter chirp sync using stronger (near) channel
+        val syncSource = if (sumEnergyL >= sumEnergyR) ringL else ringR
+        val syncOffset = findChirpStartOffset(syncSource)
+        val k0 = syncOffset.first.coerceIn(0, frameSamples)
+        val fracOffset = syncOffset.second // fractional subsample offset in [-0.5, 0.5]
+
+        System.arraycopy(ringL, k0, alignedL, 0, frameSamples)
+        System.arraycopy(ringR, k0, alignedR, 0, frameSamples)
+
+        // 3. Analytic Hilbert + De-Whitening + Regularized Reciprocal Equalization (AcuTe+ Sec. 2.4.1)
+        computeEqualizedAnalytic(alignedL, alignedR)
+
+        // 4. Cross-channel analytic mixing s_L * conj(s_R) + sub-window impulsive gating + Hann window
+        var mixEnergy = 0.0
+        for (i in 0 until frameSamples) {
+            val reL = fftLRe[i]; val imL = fftLIm[i]
+            val reR = fftRRe[i]; val imR = fftRIm[i]
+            val r = reL * reR + imL * imR
+            val im = imL * reR - reL * imR
+            mixRe[i] = r
+            mixIm[i] = im
+            mixEnergy += r * r + im * im
+        }
+        if (mixEnergy <= 1e-18) {
+            return FmcwFrameResult(
+                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
+                isLocked = false, stereoSeparated = true, rightIsFar = polarityScore > 0.0,
+                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase),
+                windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen
+            )
+        }
+
+        // Sub-window impulsive interference clamp (suppresses transient claps/bursts along chirp)
+        clampImpulsiveSubwindows(mixRe, mixIm)
+        for (i in 0 until frameSamples) {
+            val w = hannWindow[i]
+            mixRe[i] *= w
+            mixIm[i] *= w
+        }
+
+        // 5. Bidirectional Zoom-DFT centered at chirp midpoint t = T/2 (cancels integer-bin phase skew)
+        val midIdx = 0.5 * (frameSamples - 1)
+        val invFs = 1.0 / sampleRateHz
+        for (b in 0 until zoomCount) {
+            val f = zoomMinHz + b * zoomStepHz
+            val dOmega = TWO_PI * f * invFs
+            // Evaluate both +f and -f simultaneously via cos/sin recurrence
+            var sPosRe = 0.0; var sPosIm = 0.0
+            var sNegRe = 0.0; var sNegIm = 0.0
+            val startAngle = -dOmega * midIdx
+            var c = cos(startAngle)
+            var s = sin(startAngle)
+            val stepC = cos(dOmega)
+            val stepS = sin(dOmega)
+            for (n in 0 until frameSamples) {
+                val xr = mixRe[n]
+                val xi = mixIm[n]
+                // +f bin: multiply by e^{-j omega (n - mid)} = (c - j s)
+                sPosRe += xr * c + xi * s
+                sPosIm += xi * c - xr * s
+                // -f bin: multiply by e^{+j omega (n - mid)} = (c + j s)
+                sNegRe += xr * c - xi * s
+                sNegIm += xi * c + xr * s
+
+                val nextC = c * stepC - s * stepS
+                s = s * stepC + c * stepS
+                c = nextC
+            }
+            curPosRe[b] = sPosRe
+            curPosIm[b] = sPosIm
+            curNegRe[b] = sNegRe
+            curNegIm[b] = sNegIm
+
+            val pPos = sPosRe * sPosRe + sPosIm * sPosIm
+            val pNeg = sNegRe * sNegRe + sNegIm * sNegIm
+            if (!specAvgInit) {
+                avgPosPower[b] = pPos
+                avgNegPower[b] = pNeg
+            } else {
+                avgPosPower[b] += POWER_SPEC_EMA_ALPHA * (pPos - avgPosPower[b])
+                avgNegPower[b] += POWER_SPEC_EMA_ALPHA * (pNeg - avgNegPower[b])
+            }
+        }
+        // Out-of-band baseband noise probes (well outside signal + Hann mainlobe)
+        for (p in 0 until NOISE_PROBE_COUNT) {
+            val f = noiseProbeFreqs[p]
+            val dOmega = TWO_PI * f * invFs
+            var nPosRe = 0.0; var nPosIm = 0.0
+            var nNegRe = 0.0; var nNegIm = 0.0
+            val startAngle = -dOmega * midIdx
+            var c = cos(startAngle)
+            var s = sin(startAngle)
+            val stepC = cos(dOmega)
+            val stepS = sin(dOmega)
+            for (n in 0 until frameSamples) {
+                val xr = mixRe[n]
+                val xi = mixIm[n]
+                nPosRe += xr * c + xi * s
+                nPosIm += xi * c - xr * s
+                nNegRe += xr * c - xi * s
+                nNegIm += xi * c + xr * s
+                val nextC = c * stepC - s * stepS
+                s = s * stepC + c * stepS
+                c = nextC
+            }
+            val pPos = nPosRe * nPosRe + nPosIm * nPosIm
+            val pNeg = nNegRe * nNegRe + nNegIm * nNegIm
+            if (!specAvgInit) {
+                avgPosNoiseProbe[p] = pPos
+                avgNegNoiseProbe[p] = pNeg
+            } else {
+                avgPosNoiseProbe[p] += POWER_SPEC_EMA_ALPHA * (pPos - avgPosNoiseProbe[p])
+                avgNegNoiseProbe[p] += POWER_SPEC_EMA_ALPHA * (pNeg - avgNegNoiseProbe[p])
+            }
+        }
+        specAvgInit = true
+
+        // 6. Determine physical search window around expected STMDD & auto-detect FAR vs NEAR polarity
+        val refPath = if (calibratedPathLengthM.isFinite()) calibratedPathLengthM else nominalPathLengthM
+        val searchPathMin = if (calibratedPathLengthM.isFinite()) {
+            (calibratedPathLengthM * 0.80).coerceAtLeast(0.03)
+        } else {
+            (refPath * 0.55).coerceIn(0.04, 0.12)
+        }
+        val searchPathMax = if (calibratedPathLengthM.isFinite()) {
+            (calibratedPathLengthM * 1.20).coerceAtMost(0.24)
+        } else {
+            (refPath * 1.45).coerceIn(0.16, 0.23)
+        }
+        val fSearchMin = (band.bandwidthHz * searchPathMin / (durationSec * 365.0)).coerceAtLeast(zoomMinHz)
+        val fSearchMax = (band.bandwidthHz * searchPathMax / (durationSec * 315.0)).coerceAtMost(zoomMaxHz)
+        val idxMin = ((fSearchMin - zoomMinHz) / zoomStepHz).toInt().coerceIn(1, zoomCount - 2)
+        val idxMax = ((fSearchMax - zoomMinHz) / zoomStepHz).toInt().coerceIn(idxMin, zoomCount - 2)
+
+        var maxPosPow = 0.0
+        var maxNegPow = 0.0
+        for (b in idxMin..idxMax) {
+            if (avgPosPower[b] > maxPosPow) maxPosPow = avgPosPower[b]
+            if (avgNegPower[b] > maxNegPow) maxNegPow = avgNegPower[b]
+        }
+        if (maxPosPow > maxNegPow * 1.15) {
+            polarityScore = (polarityScore + 1.0).coerceAtMost(10.0)
+        } else if (maxNegPow > maxPosPow * 1.15) {
+            polarityScore = (polarityScore - 1.0).coerceAtLeast(-10.0)
+        }
+        val rightIsFar = polarityScore > 0.0
+        val activePower = if (rightIsFar) avgPosPower else avgNegPower
+        val activeCurRe = if (rightIsFar) curPosRe else curNegRe
+        val activeCurIm = if (rightIsFar) curPosIm else curNegIm
+
+        // 7. Peak selection: AcuTe+ MAP brother-peak multipath selector (WIDE) or averaged local max (SILENT)
+        val peakIdx = selectMainPeakIndex(activePower, idxMin, idxMax)
+        val peakPow = activePower[peakIdx]
+
+        // Mainlobe-free out-of-band baseband noise floor (median of 16 probe bins rejects stray far echoes)
+        val activeNoiseProbes = if (rightIsFar) avgPosNoiseProbe else avgNegNoiseProbe
+        System.arraycopy(activeNoiseProbes, 0, noiseSortScratch, 0, NOISE_PROBE_COUNT)
+        noiseSortScratch.sort()
+        val medianProbe = 0.5 * (noiseSortScratch[NOISE_PROBE_COUNT / 2 - 1] + noiseSortScratch[NOISE_PROBE_COUNT / 2])
+        val noiseFloor = medianProbe.coerceAtLeast(1e-18)
+        val snrDb = if (peakPow <= 1e-18) -100.0 else (10.0 * (ln(peakPow / noiseFloor) / ln(10.0))).coerceIn(-100.0, 70.0)
+        val isLocked = snrDb.isFinite() && snrDb >= minSnrDb
+
+        // 8. Sub-bin log-parabolic beat-frequency interpolation
+        val pL = ln(activePower[(peakIdx - 1).coerceAtLeast(0)].coerceAtLeast(1e-18))
+        val pC = ln(activePower[peakIdx].coerceAtLeast(1e-18))
+        val pR = ln(activePower[(peakIdx + 1).coerceAtMost(zoomCount - 1)].coerceAtLeast(1e-18))
+        val denom = (pL - 2.0 * pC + pR)
+        val deltaBin = if (abs(denom) > 1e-9) (0.5 * (pL - pR) / denom).coerceIn(-0.5, 0.5) else 0.0
+        val rawBeatHz = zoomMinHz + (peakIdx + deltaBin) * zoomStepHz
+
+        if (isLocked && rawBeatHz.isFinite()) {
+            smoothedBeatHz = if (smoothedBeatHz.isNaN()) {
+                rawBeatHz
+            } else {
+                smoothedBeatHz + BEAT_FREQ_EMA_ALPHA * (rawBeatHz - smoothedBeatHz)
+            }
+        }
+
+        // 9. Midpoint isolated air-borne peak phase tracking (cancels 0 Hz structure-borne leakage
+        //    and distant multipath while providing <0.05 K relative deltaT resolution!)
+        val targetZeroGen = pendingZeroGen.get()
+        if (isLocked) {
+            // Evaluate isolated peak complex phase with consistent sign convention (dphi > 0 when T rises):
+            // If rightIsFar: s_L * s_R* has positive beat +f_d and phase +2*pi*f_c*dt -> negate so phase = -2*pi*f_c*dt
+            // If leftIsFar:  s_L * s_R* has negative beat -f_d and phase -2*pi*f_c*dt -> keep sign!
+            val rawPhaseAtBin = atan2(activeCurIm[peakIdx], activeCurRe[peakIdx])
+            val signedPhase = if (rightIsFar) -rawPhaseAtBin else rawPhaseAtBin
+            // Compensate fractional subsample sync jitter: deltaPhi_sync = 2*pi*f_d*(fracOffset/fs)
+            val syncCorr = TWO_PI * rawBeatHz * (fracOffset / sampleRateHz)
+            val wrapped = CramerAcoustics.wrapPhaseRad(signedPhase + if (rightIsFar) -syncCorr else syncCorr)
+
+            if (!hasLastPhase) {
+                lastWrappedPhase = wrapped
+                unwrappedPhase = wrapped
+                hasLastPhase = true
+            } else {
+                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
+                if (abs(rawDiff) <= MAX_PHASE_STEP_RAD) {
+                    unwrappedPhase += rawDiff
+                }
+                lastWrappedPhase = wrapped
+            }
+            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
+                zeroBaselinePhase = unwrappedPhase
+                appliedZeroGen = targetZeroGen
+            }
+        } else if (appliedZeroGen != targetZeroGen) {
+            zeroBaselinePhase = Double.NaN
+            appliedZeroGen = targetZeroGen
+        }
+
+        val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
+
+        // 10. Direct absolute T_amb from beat frequency + calibrated d_STMDD via Cramer (1993)
+        val absTempC = if (isLocked && calibratedPathLengthM.isFinite() && smoothedBeatHz.isFinite() && smoothedBeatHz > 1.0) {
+            val speedMps = (calibratedPathLengthM * band.bandwidthHz) / (smoothedBeatHz * durationSec)
+            CramerAcoustics.tempFromSpeedOfSoundC(
+                targetSpeedMps = speedMps,
+                rhFraction = rhFraction,
+                pressurePa = pressurePa
+            )
+        } else {
+            Double.NaN
+        }
+
+        return FmcwFrameResult(
+            beatFreqHz = rawBeatHz,
+            smoothedBeatFreqHz = smoothedBeatHz,
+            snrDb = snrDb,
+            isLocked = isLocked,
+            stereoSeparated = true,
+            rightIsFar = rightIsFar,
+            deltaPhaseFromZeroRad = deltaZero,
+            windDetected = windDetected,
+            windScore = windScore,
+            zeroGen = appliedZeroGen,
+            absoluteTempC = absTempC
+        )
+    }
+
+    /**
+     * Solve exact effective speaker-to-two-microphone distance difference d_STMDD (m)
+     * from an averaged beat frequency at a known reference temperature using Cramer (1993).
+     */
+    fun calibratePathLengthM(
+        meanBeatFreqHz: Double,
+        refTempC: Double,
+        rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION,
+        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
+    ): Double {
+        if (!meanBeatFreqHz.isFinite() || meanBeatFreqHz <= 1.0 || !refTempC.isFinite()) return Double.NaN
+        val cRef = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
+        val d = (cRef * meanBeatFreqHz * durationSec) / band.bandwidthHz
+        return if (d.isFinite() && d in 0.02..0.24) d else Double.NaN
+    }
+
+    private fun findChirpStartOffset(buf2N: DoubleArray): Pair<Int, Double> {
+        syncRe.fill(0.0)
+        syncIm.fill(0.0)
+        val n2 = frameSamples * 2
+        for (i in 0 until n2) syncRe[i] = buf2N[i]
+        Radix2Fft.transform(syncRe, syncIm, inverse = false)
+        for (i in 0 until syncFftLen) {
+            val sr = syncRe[i]; val si = syncIm[i]
+            val rr = syncRefConjRe[i]; val ri = syncRefConjIm[i]
+            syncRe[i] = sr * rr - si * ri
+            syncIm[i] = sr * ri + si * rr
+        }
+        Radix2Fft.transform(syncRe, syncIm, inverse = true)
+
+        var bestIdx = 0
+        var bestVal = Double.NEGATIVE_INFINITY
+        // Valid contiguous chirp start lies in [0, frameSamples]
+        for (i in 0..frameSamples) {
+            val v = abs(syncRe[i])
+            if (v > bestVal) {
+                bestVal = v
+                bestIdx = i
+            }
+        }
+        val vL = abs(syncRe[(bestIdx - 1).coerceAtLeast(0)])
+        val vC = abs(syncRe[bestIdx])
+        val vR = abs(syncRe[(bestIdx + 1).coerceAtMost(frameSamples)])
+        val denom = (vL - 2.0 * vC + vR)
+        val frac = if (abs(denom) > 1e-9) (0.5 * (vL - vR) / denom).coerceIn(-0.5, 0.5) else 0.0
+        return bestIdx to frac
+    }
+
+    private fun computeEqualizedAnalytic(lIn: DoubleArray, rIn: DoubleArray) {
+        fftLRe.fill(0.0); fftLIm.fill(0.0)
+        fftRRe.fill(0.0); fftRIm.fill(0.0)
+        for (i in 0 until frameSamples) {
+            fftLRe[i] = lIn[i]
+            fftRRe[i] = rIn[i]
+        }
+        Radix2Fft.transform(fftLRe, fftLIm, inverse = false)
+        Radix2Fft.transform(fftRRe, fftRIm, inverse = false)
+
+        // Update smoothed in-band channel magnitude response |H(f)|
+        for (k in minPassBin..maxPassBin) {
+            val mag = 0.5 * (hypot(fftLRe[k], fftLIm[k]) + hypot(fftRRe[k], fftRIm[k]))
+            channelMagEma[k] = if (!channelMagInit) mag else (channelMagEma[k] + 0.15 * (mag - channelMagEma[k]))
+        }
+        channelMagInit = true
+
+        // Smooth |H(f)| across +/-16 frequency bins (~187 Hz) so equalizer corrects speaker/mic
+        // roll-off without inverting narrowband multipath comb-filter notches.
+        var maxH = 1e-9
+        for (k in minPassBin..maxPassBin) {
+            val lo = (k - EQ_SMOOTH_HALF_BINS).coerceAtLeast(minPassBin)
+            val hi = (k + EQ_SMOOTH_HALF_BINS).coerceAtMost(maxPassBin)
+            var sum = 0.0
+            for (m in lo..hi) sum += channelMagEma[m]
+            val avg = sum / (hi - lo + 1)
+            channelMagSmooth[k] = avg
+            if (avg > maxH) maxH = avg
+        }
+
+        // Zero DC, out-of-band, and negative frequencies (analytic Hilbert), apply de-whitening & EQ
+        val reg = EQ_REG_DELTA * maxH
+        for (k in 0 until fftLen) {
+            if (k in minPassBin..maxPassBin) {
+                // Regularized reciprocal equalizer H'(f) = gamma / (|H(f)| + c_delta * gamma), capped at 4x
+                val eqGain = (maxH / (channelMagSmooth[k] + reg)).coerceIn(0.5, 4.0) * 2.0
+                val dwRe = dewhitenRe[k]
+                val dwIm = dewhitenIm[k]
+
+                val lr = fftLRe[k]; val li = fftLIm[k]
+                fftLRe[k] = (lr * dwRe - li * dwIm) * eqGain
+                fftLIm[k] = (lr * dwIm + li * dwRe) * eqGain
+
+                val rr = fftRRe[k]; val ri = fftRIm[k]
+                fftRRe[k] = (rr * dwRe - ri * dwIm) * eqGain
+                fftRIm[k] = (rr * dwIm + ri * dwRe) * eqGain
+            } else {
+                fftLRe[k] = 0.0; fftLIm[k] = 0.0
+                fftRRe[k] = 0.0; fftRIm[k] = 0.0
+            }
+        }
+        Radix2Fft.transform(fftLRe, fftLIm, inverse = true)
+        Radix2Fft.transform(fftRRe, fftRIm, inverse = true)
+    }
+
+    /**
+     * Suppress short-duration impulsive acoustic bursts (claps/knocks/traffic spikes) across
+     * 32 time sub-windows of the mixed baseband signal without distorting stationary air-borne tone.
+     */
+    private fun clampImpulsiveSubwindows(re: DoubleArray, im: DoubleArray) {
+        val subCount = 32
+        val subLen = frameSamples / subCount
+        if (subLen < 16) return
+        val subRms = DoubleArray(subCount)
+        for (s in 0 until subCount) {
+            val base = s * subLen
+            var e = 0.0
+            for (k in 0 until subLen) {
+                val r = re[base + k]; val i = im[base + k]
+                e += r * r + i * i
+            }
+            subRms[s] = sqrt(e / subLen)
+        }
+        val sorted = subRms.sortedArray()
+        val medianRms = sorted[subCount / 2].coerceAtLeast(1e-12)
+        val capRms = medianRms * 2.8
+        for (s in 0 until subCount) {
+            if (subRms[s] > capRms) {
+                val scale = capRms / subRms[s]
+                val base = s * subLen
+                for (k in 0 until subLen) {
+                    re[base + k] *= scale
+                    im[base + k] *= scale
+                }
+            }
+        }
+    }
+
+    /**
+     * AcuTe+ Algorithm 1 MAP multipath peak selection:
+     * In WIDE mode (20 kHz, 1.7 cm resolution), checks each candidate local maximum (>50% of peak)
+     * for a weaker structure-borne x near-air companion "brother peak" offset by f_delta (~15..28 Hz
+     * for typical 2.5..4.5 cm speaker-to-near-mic spacing), rejecting stronger room reflections.
+     */
+    private fun selectMainPeakIndex(power: DoubleArray, idxMin: Int, idxMax: Int): Int {
+        var maxPow = 0.0
+        var maxIdx = idxMin
+        for (b in idxMin..idxMax) {
+            if (power[b] > maxPow) {
+                maxPow = power[b]
+                maxIdx = b
+            }
+        }
+        if (band != ChirpBand.WIDE || maxPow <= 1e-18) return maxIdx
+
+        // Collect local maxima above 50% of max magnitude (25% of max power)
+        val candidates = ArrayList<Int>(8)
+        val powThresh = maxPow * 0.25
+        for (b in (idxMin + 1) until idxMax) {
+            val p = power[b]
+            if (p >= powThresh && p >= power[b - 1] && p >= power[b + 1]) {
+                candidates.add(b)
+            }
+        }
+        if (candidates.size <= 1) return maxIdx
+
+        // Expected brother-peak offset f_delta = (B / T) * (d_near / c) ~ 20 Hz (for ~3.4 cm spacing)
+        val expectedOffsetHz = (band.bandwidthHz / durationSec) * (0.034 / 343.0)
+        val sigmaHz = 7.0
+        val twoSigmaSq = 2.0 * sigmaHz * sigmaHz
+        val broMinOff = ((expectedOffsetHz - 10.0) / zoomStepHz).toInt().coerceAtLeast(4)
+        val broMaxOff = ((expectedOffsetHz + 12.0) / zoomStepHz).toInt().coerceAtLeast(broMinOff + 4)
+
+        var bestIdx = maxIdx
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (cIdx in candidates) {
+            val mainAmp = sqrt(power[cIdx])
+            val bStart = (cIdx + broMinOff).coerceAtMost(zoomCount - 2)
+            val bEnd = (cIdx + broMaxOff).coerceAtMost(zoomCount - 2)
+            var broIdx = -1
+            var broPow = 0.0
+            for (k in bStart..bEnd) {
+                if (power[k] > broPow && power[k] >= power[k - 1] && power[k] >= power[k + 1]) {
+                    broPow = power[k]
+                    broIdx = k
+                }
+            }
+            val score = if (broIdx > 0 && broPow > 1e-18) {
+                val broAmp = sqrt(broPow)
+                val df = (broIdx - cIdx) * zoomStepHz
+                val ratioBonus = (mainAmp / broAmp).coerceIn(0.5, 6.0)
+                val distPenalty = exp(-((df - expectedOffsetHz) * (df - expectedOffsetHz)) / twoSigmaSq)
+                mainAmp * (1.0 + 0.6 * ratioBonus * distPenalty)
+            } else {
+                mainAmp
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = cIdx
+            }
+        }
+        return bestIdx
+    }
+
+    private fun detectIncoherentWind(stereoSeparated: Boolean): Pair<Boolean, Double> {
+        if (!stereoSeparated || frameSamples < WIND_SUBFRAMES * 8) return false to 0.0
+        val subLen = frameSamples / WIND_SUBFRAMES
+        val invSub = 1.0 / subLen
+        var grandL = 0.0
+        var grandR = 0.0
+        for (s in 0 until WIND_SUBFRAMES) {
+            val base = frameSamples + s * subLen
+            var sl = 0.0
+            var sr = 0.0
+            for (k in 0 until subLen) {
+                sl += ringL[base + k]
+                sr += ringR[base + k]
+            }
+            val ml = sl * invSub
+            val mr = sr * invSub
+            windSubMeanL[s] = ml
+            windSubMeanR[s] = mr
+            grandL += ml
+            grandR += mr
+        }
+        grandL /= WIND_SUBFRAMES
+        grandR /= WIND_SUBFRAMES
+
+        var varL = 0.0
+        var varR = 0.0
+        var cov = 0.0
+        for (s in 0 until WIND_SUBFRAMES) {
+            val dl = windSubMeanL[s] - grandL
+            val dr = windSubMeanR[s] - grandR
+            varL += dl * dl
+            varR += dr * dr
+            cov += dl * dr
+        }
+        val peakLfRms = max(sqrt(varL / WIND_SUBFRAMES), sqrt(varR / WIND_SUBFRAMES))
+        if (peakLfRms < 1e-6) return false to 0.0
+        val denom = sqrt(varL * varR)
+        val corr = if (denom > 1e-12) (cov / denom).coerceIn(-1.0, 1.0) else 0.0
+        val score = (peakLfRms / WIND_RMS_THRESHOLD) * (1.0 - corr).coerceIn(0.0, 1.5)
+        return (peakLfRms > WIND_RMS_THRESHOLD && corr < WIND_MAX_COHERENCE) to score
+    }
+}
