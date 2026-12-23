@@ -24,8 +24,8 @@ import kotlin.math.sqrt
  *   arrivals further than about one resolution cell (c / bandwidth) are suppressed.
  * - Recovery: dTau is always measured from the reference, never accumulated, so a change that
  *   happened while a frame was rejected is still visible once good frames return.
- * - Close objects: an object within about 20 cm reflects sound that arrives within one resolution cell of the
- *   direct path and shifts the fit by several kelvin. No gate can separate it, so dTau is held while the early
+ * - Close objects: a face or hand close to the phone reflects sound that arrives almost together with the direct
+ *   sound and shifts the fit by several kelvin. No gate tried so far separates it, so dTau is held while the early
  *   echoes differ from the reference. Earlier references are kept: once the object leaves, the original one
  *   matches again and nothing is lost.
  */
