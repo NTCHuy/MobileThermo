@@ -113,7 +113,7 @@ data class ThermoUiState(
     val acousticEnabled: Boolean = false,
     val acousticStatus: AcousticInterferometerEngine.Status = AcousticInterferometerEngine.Status.IDLE,
     val acousticCaptureMode: AcousticInterferometerEngine.CaptureMode = AcousticInterferometerEngine.CaptureMode.NONE,
-    val chirpBand: ChirpBand = ChirpBand.SILENT,
+    val chirpBand: ChirpBand = ChirpBand.HIGH,
     val beatFreqHz: Double = Double.NaN,
     val windDetected: Boolean = false,
     val multipathDetected: Boolean = false,
@@ -467,13 +467,23 @@ private fun TopStatusBar(
                 onClick = onToggleThermalRc
             )
             val isWide = state.chirpBand == ChirpBand.WIDE
+            val (bandLabel, bandDesc) = when (state.chirpBand) {
+                ChirpBand.HIGH -> "14-21K" to "Faintly audible 14 to 21 kHz, steadiest"
+                ChirpBand.SILENT -> "17-21K" to "Near-ultrasonic 17 to 21 kHz"
+                ChirpBand.WIDE -> "WIDE 20K" to "Wideband 1 to 21 kHz"
+            }
+            val nextBandClickLabel = when (state.chirpBand.next()) {
+                ChirpBand.HIGH -> "Switch to 14-21 kHz chirp"
+                ChirpBand.SILENT -> "Switch to 17-21 kHz near-ultrasonic chirp"
+                ChirpBand.WIDE -> "Switch to wideband phase-whitened chirp"
+            }
             ChannelTogglePill(
-                label = if (isWide) "WIDE 20K" else "17-21K",
+                label = bandLabel,
                 enabled = true,
                 active = isWide || state.acousticEnabled,
                 activeColor = if (isWide) ThermoColors.WarmingAmber else ThermoColors.CoolingCyan,
-                onClickLabel = if (isWide) "Switch to 17-21 kHz near-ultrasonic chirp" else "Switch to wideband phase-whitened chirp",
-                stateDesc = if (isWide) "Wideband 1 to 21 kHz" else "Near-ultrasonic 17 to 21 kHz",
+                onClickLabel = nextBandClickLabel,
+                stateDesc = bandDesc,
                 onClick = onToggleChirpBand
             )
             val hasCalPath = state.calibratedPathLengthM.isFinite()

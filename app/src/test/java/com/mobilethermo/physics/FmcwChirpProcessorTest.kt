@@ -359,7 +359,15 @@ class FmcwChirpProcessorTest {
             freqHz = ChirpBand.WIDE.centerFreqHz,
             refTempC = 20.0
         )
-        assertEquals("leftIsFar phase tracking must recover +4.0 K under subsample jitter", +4.0, phaseDeltaT, 0.35)
+        // At constant 50% RH the warmer air also holds more water, which is itself worth ~0.3 K of sound speed
+        val expectedDeltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
+            deltaPhiRad = 2.0 * PI * ChirpBand.WIDE.centerFreqHz * trueD *
+                (1.0 / CramerAcoustics.speedOfSoundMps(20.0, 0.50) - 1.0 / CramerAcoustics.speedOfSoundMps(24.0, 0.50)),
+            pathLengthM = trueD,
+            freqHz = ChirpBand.WIDE.centerFreqHz,
+            refTempC = 20.0
+        )
+        assertEquals("leftIsFar phase tracking must recover +4.0 K under subsample jitter", expectedDeltaT, phaseDeltaT, 0.35)
     }
 
     @Test
@@ -552,14 +560,17 @@ class FmcwChirpProcessorTest {
             0.05
         )
 
-        // External audio underrun re-anchors immediately to a shifted steady-state phase with zero step
-        proc.markExternalGlitch()
-        val underrunRes = proc.pushStereoBlock(
-            combineWeighted(0.70 to nearAir),
-            combineWeighted(0.35 to disturbedFar),
-            nominalPathLengthM = trueD
-        )
-        assertEquals(0.0, underrunRes.deltaPhaseFromZeroRad, 0.05)
+        // A playback underrun delays both microphones equally, so it must not move deltaT at all
+        var slipped = postGlitch
+        repeat(6) {
+            slipped = proc.pushStereoBlock(
+                combineWeighted(0.70 to periodicFractionalDelay(nearAir, 611.4)),
+                combineWeighted(0.35 to periodicFractionalDelay(farAir, 611.4)),
+                nominalPathLengthM = trueD
+            )
+        }
+        assertTrue(slipped.isLocked)
+        assertEquals("TX slip must not look like a temperature change", 0.0, slipped.deltaPhaseFromZeroRad, 0.05)
     }
 
     @Test
@@ -591,40 +602,144 @@ class FmcwChirpProcessorTest {
     }
 
     @Test
-    fun fmcw_externalGlitchDuringUnlockedFramePersistsUntilNextLock() {
-        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+    fun fmcw_temperatureChangeDuringSilentGapIsRecovered() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.HIGH)
         val tx = proc.txWaveform
         val trueD = 0.150
         val nearD = 0.030
-        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
-        val nearAir = periodicFractionalDelay(tx, 3950.0 + (nearD / c20) * fs)
-        val farAir = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD) / c20) * fs)
-
-        repeat(10) {
-            proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+        fun frame(tempC: Double, rh: Double = 0.50): Pair<DoubleArray, DoubleArray> {
+            val c = CramerAcoustics.speedOfSoundMps(tempC = tempC, rhFraction = rh)
+            return combineWeighted(0.70 to periodicFractionalDelay(tx, 3950.0 + (nearD / c) * fs)) to
+                combineWeighted(0.35 to periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD) / c) * fs))
         }
+        // Same water content at 25 C as 50% RH at 20 C, so only temperature changes
+        val rh25 = 0.369
+        val (l20, r20) = frame(20.0)
+        repeat(10) { proc.pushStereoBlock(l20, r20, nominalPathLengthM = trueD) }
         proc.zeroBaseline()
-        proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+        proc.pushStereoBlock(l20, r20, nominalPathLengthM = trueD)
 
-        // Underrun occurs during an unlocked silence frame
-        proc.markExternalGlitch()
-        val silentBlock = DoubleArray(proc.frameSamples)
-        val unlocked = proc.pushStereoBlock(silentBlock, silentBlock, nominalPathLengthM = trueD)
-        assertFalse(unlocked.isLocked)
+        val silence = DoubleArray(proc.frameSamples)
+        var res = proc.pushStereoBlock(silence, silence, nominalPathLengthM = trueD)
+        repeat(8) { res = proc.pushStereoBlock(silence, silence, nominalPathLengthM = trueD) }
+        assertFalse(res.isLocked)
 
-        // Next locked frame arrives with a shifted steady-state phase; preserved flag must re-anchor cleanly
-        val shiftedFar = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD + 0.0025) / c20) * fs)
-        var reanchored = unlocked
-        for (i in 0 until 12) {
-            reanchored = proc.pushStereoBlock(
-                combineWeighted(0.70 to nearAir),
-                combineWeighted(0.35 to shiftedFar),
-                nominalPathLengthM = trueD
+        // The room warmed by 5 K while nothing could be measured
+        val (l25, r25) = frame(25.0, rh25)
+        repeat(20) { res = proc.pushStereoBlock(l25, r25, nominalPathLengthM = trueD) }
+        assertTrue("Expected lock to resume after silence", res.isLocked)
+        val deltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
+            deltaPhiRad = res.deltaPhaseFromZeroRad,
+            pathLengthM = trueD,
+            freqHz = ChirpBand.HIGH.centerFreqHz,
+            refTempC = 20.0
+        )
+        assertEquals("Change during the gap must not be lost", 5.0, deltaT, 0.3)
+    }
+
+    /** Phone whose speaker fades above 14.5 kHz, with microphone self-noise and a room echo. Air stays at 26 C. */
+    private class WeakSpeakerPhone(tx: DoubleArray, fs: Int, private val noiseRms: Double, seed: Long) {
+        private val rng = java.util.Random(seed)
+        private val clean = Array(2) { DoubleArray(tx.size) }
+
+        init {
+            val n = tx.size
+            val c = CramerAcoustics.speedOfSoundMps(26.0, 0.50)
+            val re = tx.copyOf()
+            val im = DoubleArray(n)
+            Radix2Fft.transform(re, im, inverse = false)
+            // gain, metres: direct, chassis leak, desk echo at +25 cm
+            val paths = listOf(
+                listOf(1.0 to 0.028, 0.10 to 0.0, 0.08 to 0.278),
+                listOf(0.37 to 0.145, 0.04 to 0.0, 0.09 to 0.395)
             )
-            if (reanchored.isLocked) break
+            for (m in 0..1) {
+                val yr = DoubleArray(n)
+                val yi = DoubleArray(n)
+                for (k in 1 until n / 2) {
+                    val f = k.toDouble() * fs / n
+                    val speaker = Math.pow(10.0, -maxOf(0.0, f - 14_500.0) / 1000.0 * 4.0 / 20.0) * 0.001
+                    var hr = 0.0
+                    var hi = 0.0
+                    for ((g, d) in paths[m]) {
+                        val ang = -2.0 * PI * f * (d / c + 0.0283)
+                        hr += g * cos(ang)
+                        hi += g * sin(ang)
+                    }
+                    yr[k] = (re[k] * hr - im[k] * hi) * speaker
+                    yi[k] = (re[k] * hi + im[k] * hr) * speaker
+                    yr[n - k] = yr[k]
+                    yi[n - k] = -yi[k]
+                }
+                Radix2Fft.transform(yr, yi, inverse = true)
+                yr.copyInto(clean[m])
+            }
         }
-        assertTrue("Expected FMCW lock to resume after silence", reanchored.isLocked)
-        assertEquals(0.0, reanchored.deltaPhaseFromZeroRad, 0.05)
+
+        fun mic(m: Int) = DoubleArray(clean[m].size) { clean[m][it] + noiseRms * rng.nextGaussian() }
+    }
+
+    private class StillAirRun(val swingK: Double, val largestJumpK: Double, val lockedShare: Double)
+
+    private fun runStillAir(band: ChirpBand, seed: Long): StillAirRun {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = band)
+        val phone = WeakSpeakerPhone(proc.txWaveform, fs, noiseRms = 8e-5, seed = seed)
+        repeat(12) { proc.pushStereoBlock(phone.mic(0), phone.mic(1), nominalPathLengthM = 0.117) }
+        proc.zeroBaseline()
+        val temps = ArrayList<Double>()
+        var locked = 0
+        val frames = 180
+        repeat(frames) {
+            val r = proc.pushStereoBlock(phone.mic(0), phone.mic(1), nominalPathLengthM = 0.117)
+            if (r.isLocked) locked++
+            temps += CramerAcoustics.deltaTFromPhaseShiftRad(
+                deltaPhiRad = r.deltaPhaseFromZeroRad,
+                pathLengthM = 0.117,
+                freqHz = band.centerFreqHz,
+                refTempC = 26.0
+            )
+        }
+        return StillAirRun(
+            swingK = temps.max() - temps.min(),
+            largestJumpK = temps.zipWithNext { a, b -> kotlin.math.abs(b - a) }.max(),
+            lockedShare = locked.toDouble() / frames
+        )
+    }
+
+    @Test
+    fun fmcw_stillAirStaysStillOnWeakSpeakerInEveryBand() {
+        // v1.0.6 swung by several kelvin here while reporting a lock
+        for (band in ChirpBand.entries) {
+            for (seed in 1L..3L) {
+                val run = runStillAir(band, seed)
+                assertTrue("$band seed=$seed lost lock: ${run.lockedShare}", run.lockedShare > 0.98)
+                assertTrue("$band seed=$seed swing ${run.swingK} K", run.swingK < 1.2)
+                assertTrue("$band seed=$seed jump ${run.largestJumpK} K", run.largestJumpK < 0.5)
+            }
+        }
+    }
+
+    @Test
+    fun fmcwWide_phoneHardwareAndNoiseAreNotReportedAsEcho() {
+        // v1.0.6 flagged echo almost constantly here: a fading speaker, chassis leak and noise, but nothing moving
+        for (seed in 1L..3L) {
+            val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+            val phone = WeakSpeakerPhone(proc.txWaveform, fs, noiseRms = 8e-5, seed = seed)
+            var beat = 0.0
+            repeat(120) {
+                val r = proc.pushStereoBlock(phone.mic(0), phone.mic(1), nominalPathLengthM = 0.117)
+                assertFalse("Uncalibrated WIDE has nothing to protect from echo", r.multipathDetected)
+                beat = r.smoothedBeatFreqHz
+            }
+            val d = proc.calibratePathLengthM(beat, refTempC = 26.0)
+            assertTrue(d.isFinite())
+            var flagged = 0
+            repeat(120) {
+                val r = proc.pushStereoBlock(phone.mic(0), phone.mic(1), nominalPathLengthM = 0.117, calibratedPathLengthM = d)
+                if (r.multipathDetected) flagged++
+            }
+            assertTrue("seed=$seed flags echo in $flagged of 120 still frames", flagged <= 12)
+        }
     }
 
     @Test

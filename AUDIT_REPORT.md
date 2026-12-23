@@ -46,7 +46,7 @@
 
 ## Final v1.0.5 Verification Results
 - **Repository Consistency (`python3 scripts/verify_repo_consistency.py`):** **PASSED** (`4,947` profiles, `86` brands, `146` mappings [`133` prefixes + `13` codenames], `SHA256SUMS.txt` OK, doc/TeX counts aligned to `69` tests).
-- **Unit & Robolectric Test Suite (`71` `@Test` methods across 11 files):**
+- **Unit & Robolectric Test Suite (`76` `@Test` methods across 11 files):**
   - `AcousticPhysicsTest`: 17 (Cramer speed/humidity, NaN out-of-range guards, mono CW lock-in, `±π` unwrap, 10.08M-sample wrapped-phase precision, sustained-shift re-anchor, unlocked-frame underrun flag preservation)
   - `FmcwChirpProcessorTest`: 15 (Radix-2 FFT, Bluestein CZT path, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, unlocked-frame underrun flag preservation, wind detection)
   - `SensorFusionTest`: 13 (fast transient bounds, relock continuity, railed-value/conflict/multipath cross-checks, confidence caps, `zeroDeltaT()`, disabled-battery non-conflict)
@@ -58,7 +58,7 @@
   - `MotionGateEngineTest`: 2 (fail-closed on `start()` and on `stop()`)
   - `PhoneCatalogRepositoryTest`: 2 (strict HTTPS & GitHub redirect allowlist validation)
   - `ThermalRcEngineTest`: 2 (`CURRENT_AVERAGE` µA latch disambiguation & `resetEstimator()` fail-closed check)
-  - *Note:* All 71 `@Test` methods across 11 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
+  - *Note:* All 76 `@Test` methods across 11 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
 - **Android Lint (`./gradlew lintDebug lintVitalRelease`, `abortOnError = true`):** Baseline **PASSED (0 errors)**; re-run in CI on push/PR.
 - **APK Builds (`assembleDebug` & R8-minified `assembleRelease`):**
   - Historical v1.0.4 baseline `app/build/outputs/apk/debug/app-debug.apk`: `9.4 MB` (`com.mobilethermo.app.debug`, `versionCode 5`, `versionName 1.0.4-debug`, `targetSdk 35`)

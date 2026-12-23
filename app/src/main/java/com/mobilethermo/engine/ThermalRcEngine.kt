@@ -77,6 +77,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     private val stateLock = Any()
     private val estimator = ThermalRcKalmanEstimator()
+    private var pendingAmbientStepC = 0.0
+    private var ambientTracked = false
     private val equilibriumTracker = BatteryEquilibriumTracker()
     private val _reading = MutableStateFlow(ThermalReading())
     val reading: StateFlow<ThermalReading> = _reading.asStateFlow()
@@ -141,6 +143,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     fun resetEstimator() {
         synchronized(stateLock) {
             estimator.reset()
+            pendingAmbientStepC = 0.0
+            ambientTracked = false
             equilibriumTracker.reset()
             lastSampleElapsedMs = 0L
             sessionForceMicroAmps = null
@@ -173,6 +177,14 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         hwAmbC = null
         hwRhPct = null
         hwPressHpa = null
+    }
+
+    /** Report an ambient change measured acoustically; applied on the next [refresh]. */
+    fun reportAcousticAmbientStep(stepC: Double, tracking: Boolean) {
+        synchronized(stateLock) {
+            if (stepC.isFinite()) pendingAmbientStepC += stepC
+            ambientTracked = tracking
+        }
     }
 
     /** Called periodically from Dispatchers.Default loop to propagate the Thermal-RC Kalman filter. */
@@ -279,8 +291,11 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                     pSelfW = pSelfW,
                     dtSec = dtSec,
                     isCharging = elevatedSelfHeat,
-                    motionRegime = motionRegime
+                    motionRegime = motionRegime,
+                    knownAmbientStepC = pendingAmbientStepC,
+                    ambientTracked = ambientTracked
                 )
+                pendingAmbientStepC = 0.0
             }
 
             val stab = equilibriumTracker.update(

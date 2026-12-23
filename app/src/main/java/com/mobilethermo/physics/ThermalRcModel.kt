@@ -214,6 +214,10 @@ class ThermalRcKalmanEstimator(
     private var p11 = 9.0
     private var lastTbMeas = Double.NaN
 
+    private companion object {
+        const val TRACKED_WALK_SCALE = 0.02
+    }
+
     fun configureThermalParameters(rThKPerW: Double, tauSec: Double) {
         if (rThKPerW.isFinite()) nominalRthKPerW = rThKPerW.coerceIn(1.5, 10.0)
         if (tauSec.isFinite()) nominalTauSec = tauSec.coerceIn(120.0, 3600.0)
@@ -231,12 +235,19 @@ class ThermalRcKalmanEstimator(
         lastTbMeas = Double.NaN
     }
 
+    /**
+     * [knownAmbientStepC] is an ambient change already measured by a faster sensor (acoustics). Feeding it
+     * in as a control input keeps the slow battery from contradicting, and later erasing, a real change.
+     * [ambientTracked] tells the filter that further ambient drift will be reported the same way.
+     */
     fun update(
         tbMeasC: Double,
         pSelfW: Double,
         dtSec: Double,
         isCharging: Boolean,
-        motionRegime: DeviceMotionRegime
+        motionRegime: DeviceMotionRegime,
+        knownAmbientStepC: Double = 0.0,
+        ambientTracked: Boolean = false
     ): Double {
         if (!tbMeasC.isFinite()) return tAmbEstC
         if (!dtSec.isFinite()) return tAmbEstC
@@ -276,8 +287,8 @@ class ThermalRcKalmanEstimator(
         // Exact ZOH transition
         val a = exp(-dt / tau)
         val b = 1.0 - a
-        val tbPred = a * tbEstC + b * tAmbEstC + b * rTh * pSafe
-        val tambPred = tAmbEstC
+        val tambPred = tAmbEstC + (if (knownAmbientStepC.isFinite()) knownAmbientStepC else 0.0)
+        val tbPred = a * tbEstC + b * tambPred + b * rTh * pSafe
 
         // Covariance predict: P^- = F P F^T + Q
         val q0 = processNoiseTbC2PerSec * dt
@@ -286,7 +297,7 @@ class ThermalRcKalmanEstimator(
             motionRegime == DeviceMotionRegime.HELD_IN_HAND -> 2.0
             else -> 1.0
         }
-        val q1 = processNoiseTambC2PerSec * dt * q1Scale
+        val q1 = processNoiseTambC2PerSec * dt * q1Scale * (if (ambientTracked) TRACKED_WALK_SCALE else 1.0)
         val pp00 = a * a * p00 + 2.0 * a * b * p01 + b * b * p11 + q0
         val pp01 = a * p01 + b * p11
         val pp11 = (p11 + q1).coerceAtMost(25.0)
@@ -356,6 +367,23 @@ class SensorFusionFilter {
     private var acousticBlend = 0.0
     private var acousticOnlyDeltaC = 0.0
     private var acousticOnlyVarC2 = 0.04
+    private var ambAtDropoutC = Double.NaN
+
+    private companion object {
+        const val WIND_SIGMA_C = 1.20 // ~0.7 m/s of airflow along the acoustic path
+        const val DRIFT_FREE_WALK_C2_PER_SEC = 1e-5
+        const val PATH_GAIN_REL_SIGMA = 0.10 // uncalibrated mic spacing scales every deltaT
+    }
+
+    private fun gainVarC2(deltaC: Double): Double =
+        if (deltaC.isFinite()) (PATH_GAIN_REL_SIGMA * deltaC).let { it * it } else 0.0
+
+    /** Ambient change to apply this tick; a drift-free step may cover the time the channel was closed. */
+    private fun acousticStep(stepC: Double, driftFree: Boolean, spansGap: Boolean): Double = when {
+        driftFree && (wasAcousticActive || spansGap) -> stepC.coerceIn(-30.0, 30.0)
+        !wasAcousticActive -> 0.0 // first valid frame after unlock: re-anchor without a jump
+        else -> stepC.coerceIn(-1.6, 1.6)
+    }
 
     fun reset() {
         initialized = false
@@ -366,6 +394,7 @@ class SensorFusionFilter {
         acousticBlend = 0.0
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
+        ambAtDropoutC = Double.NaN
     }
 
     /** Zero the relative deltaT baseline at the current fused ambient estimate. */
@@ -375,6 +404,7 @@ class SensorFusionFilter {
         }
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
+        ambAtDropoutC = Double.NaN
     }
 
     /** Anchor absolute ambient estimate to a user-provided reference thermometer reading. */
@@ -388,6 +418,7 @@ class SensorFusionFilter {
         wasAcousticActive = false
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
+        ambAtDropoutC = Double.NaN
     }
 
     fun update(
@@ -408,14 +439,22 @@ class SensorFusionFilter {
         acousticAbsVarianceC2: Double = 0.64,
         multipathDetected: Boolean = false,
         hasHwHumidity: Boolean = false,
-        batteryCrossCheckAmbC: Double = Double.NaN
+        batteryCrossCheckAmbC: Double = Double.NaN,
+        /**
+         * 1-sigma random error of a drift-free acoustic deltaT (dual-mic delay tracker). When finite,
+         * [acousticDeltaStepC] is trusted across gaps and during wind; NaN keeps the mono CW behaviour.
+         */
+        acousticSigmaC: Double = Double.NaN,
+        /** [acousticDeltaStepC] is measured from the last reading before the acoustic channel dropped out. */
+        acousticStepSpansGap: Boolean = false
     ): FusionOutput {
+        val driftFree = acousticSigmaC.isFinite()
         val dt = if (dtSec.isFinite()) dtSec.coerceIn(0.05, 60.0) else 0.5
         val rcValid = rcAmbientC.isFinite()
         val hwValid = hwAmbientC != null && hwAmbientC.isFinite()
         val minAcousticSnr = if (isDualMicDifferential) 10.0 else 14.0
         val acousticUsable = acousticGateOpen &&
-            !windDetected &&
+            (!windDetected || driftFree) &&
             acousticDeltaStepC.isFinite() &&
             acousticSnrDb.isFinite() &&
             acousticSnrDb >= minAcousticSnr
@@ -491,11 +530,15 @@ class SensorFusionFilter {
         if (!initialized) {
             // Pure Acoustic Relative-DeltaT mode (e.g., when Battery Thermal-RC is switched OFF)
             if (acousticUsable) {
-                val safeStep = if (!wasAcousticActive) 0.0 else acousticDeltaStepC.coerceIn(-1.6, 1.6)
+                val safeStep = acousticStep(acousticDeltaStepC, driftFree, acousticStepSpansGap)
                 acousticOnlyDeltaC += safeStep
-                val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
-                val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
-                acousticOnlyVarC2 = (acousticOnlyVarC2 + 0.002 * dt + acousticNoiseVar).coerceAtMost(4.0)
+                acousticOnlyVarC2 = if (driftFree) {
+                    0.01 + acousticSigmaC * acousticSigmaC + gainVarC2(acousticOnlyDeltaC)
+                } else {
+                    val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
+                    val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
+                    (acousticOnlyVarC2 + 0.002 * dt + acousticNoiseVar).coerceAtMost(4.0)
+                }
                 wasAcousticActive = true
                 acousticBlend = 1.0
                 val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
@@ -506,12 +549,14 @@ class SensorFusionFilter {
                 }
                 val sigmaHumidity = if (!hasHwHumidity) 0.25 else 0.0
                 val sigmaMultipath = if (multipathDetected) 1.50 else 0.0
+                val sigmaWind = if (windDetected) WIND_SIGMA_C else 0.0
                 val sigmaConflict = if (sensorConflict) (0.35 * conflictDeltaC).coerceIn(1.5, 6.0) else 0.0
                 val u95 = (1.96 * sqrt(
                     acousticOnlyVarC2 +
                         sigmaCal * sigmaCal +
                         sigmaHumidity * sigmaHumidity +
                         sigmaMultipath * sigmaMultipath +
+                        sigmaWind * sigmaWind +
                         sigmaConflict * sigmaConflict
                 )).coerceIn(0.15, 12.0)
                 var conf = (100.0 - u95 * 14.0 + 12.0).toInt()
@@ -552,17 +597,21 @@ class SensorFusionFilter {
 
         // 1. Acoustic fast-transient prediction with relock re-anchor
         if (acousticUsable) {
-            val safeStep = if (!wasAcousticActive) {
-                // First valid frame after unlock: re-anchor cleanly with zero step jump
-                0.0
-            } else {
-                acousticDeltaStepC.coerceIn(-1.6, 1.6)
+            if (!wasAcousticActive && driftFree && acousticStepSpansGap && ambAtDropoutC.isFinite()) {
+                // The gap step already contains whatever the battery channel inferred meanwhile
+                fusedAmbC = ambAtDropoutC
             }
-            fusedAmbC += safeStep
-            val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
-            val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
-            pAmb += (0.002 * dt) + acousticNoiseVar
+            fusedAmbC += acousticStep(acousticDeltaStepC, driftFree, acousticStepSpansGap)
+            if (driftFree) {
+                pAmb += DRIFT_FREE_WALK_C2_PER_SEC * dt
+            } else {
+                val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
+                val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
+                pAmb += (0.002 * dt) + acousticNoiseVar
+            }
+            ambAtDropoutC = Double.NaN
         } else {
+            if (wasAcousticActive) ambAtDropoutC = fusedAmbC
             // Smooth process-noise growth proportional to (1 - acousticBlend)
             pAmb += (0.002 + 0.013 * (1.0 - acousticBlend)) * dt
         }
@@ -617,7 +666,12 @@ class SensorFusionFilter {
             DeviceMotionRegime.HELD_IN_HAND -> if (acAbsValid) 0.35 else 0.85
             DeviceMotionRegime.IN_MOTION -> 0.60
         }
-        val sigmaWind = if (windDetected) 1.20 else 0.0
+        val sigmaWind = if (windDetected) WIND_SIGMA_C else 0.0
+        val varAcoustic = if (acousticUsable && driftFree) {
+            acousticSigmaC * acousticSigmaC + gainVarC2(fusedAmbC - baselineAmbC)
+        } else {
+            0.0
+        }
         val sigmaHumidity = if (acousticUsable && !hasHwHumidity) 0.25 else 0.0
         val sigmaMultipath = if (multipathDetected) 1.50 else 0.0
         val sigmaConflict = if (sensorConflict) (0.35 * conflictDeltaC).coerceIn(1.5, 6.0) else 0.0
@@ -633,6 +687,7 @@ class SensorFusionFilter {
         }
         val u1Sigma = sqrt(
             pAmb +
+                varAcoustic +
                 sigmaChg * sigmaChg +
                 sigmaHand * sigmaHand +
                 sigmaWind * sigmaWind +
