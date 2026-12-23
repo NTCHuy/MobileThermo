@@ -1,8 +1,8 @@
 # MobileThermo v1.0.6 / v1.0.5 / v1.0.4 — Audit Remediation & Verification Report
 
-## After v1.0.6: First Phone Recording
-One 5-minute recording on a Redmi Note 13, no reference thermometer. It showed faults that the simulations had missed:
-- **Outdated first battery reading:** Android first returned 35.8 °C, then 26.3 °C half a second later. The estimate had already started from the old value. Android 15 can store two battery broadcasts and delivers both at registration, so the first can be hours old. The newest one now always wins, everything derived from an outdated one is discarded, and the starting guess uses the median power of the first 3 s instead of one sample.
+## After v1.0.6: First Phone Recordings
+Two short recordings on a Redmi Note 13, no reference thermometer. They showed faults that the simulations had missed:
+- **Outdated first battery reading:** Android first returned 35.8 °C, then 26.3 °C half a second later. The estimate had already started from the old value. Android 15 can store two battery broadcasts and delivers both at registration, so the first can be hours old. The newest one now always wins, everything derived from an outdated one is discarded, and the starting guess no longer uses the power at launch. That power says nothing about the past load: in a second recording, 2.9 W at launch put `T amb` at 11.6 °C while a phone rested for 45 minutes read 21.6 °C. A fixed 0.5 W is assumed instead, with an uncertainty that covers both rest and heavy use.
 - **Early `BATT LOCKED`:** this phone updates its battery temperature about every 64 s, so the wait between two updates looked steady. The lock now needs at least 3 real updates over 110 s.
 - **Slow correction of a wrong starting level:** with acoustics on, fusion trusted the battery model 6x less, and the correction appeared as a falling ΔT. It now follows the model at full trust and moves the ΔT baseline along.
 - **Not solved:** a breath at close range does not produce a usable temperature reading. ΔT swung in both directions, and the cause is unknown. The new `REC` button captures the `14–21 kHz` signal to study it.

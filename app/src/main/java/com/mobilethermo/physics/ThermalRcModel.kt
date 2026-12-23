@@ -283,13 +283,11 @@ class ThermalRcKalmanEstimator(
     private var p11 = 9.0
     private var lastTbMeas = Double.NaN
 
-    private var seedElapsedSec = 0.0
-    private val seedPowerW = ArrayList<Double>(SEED_MAX_SAMPLES)
-
     private companion object {
         const val TRACKED_WALK_SCALE = 0.02
-        const val SEED_WINDOW_SEC = 3.0
-        const val SEED_MAX_SAMPLES = 16
+
+        // Between a phone that rested (about 0.1 W) and one in heavy use (about 1 W)
+        const val TYPICAL_PAST_POWER_W = 0.5
     }
 
     fun configureThermalParameters(rThKPerW: Double, tauSec: Double) {
@@ -307,8 +305,6 @@ class ThermalRcKalmanEstimator(
         p01 = 0.0
         p11 = 9.0
         lastTbMeas = Double.NaN
-        seedElapsedSec = 0.0
-        seedPowerW.clear()
     }
 
     /**
@@ -343,21 +339,16 @@ class ThermalRcKalmanEstimator(
             DeviceMotionRegime.IN_MOTION -> nominalTauSec * 0.80
         }
 
-        // The starting guess assumes the battery is in balance with its own heat. Launching the app causes a
-        // short power spike, so use the median power of the first seconds instead of one sample.
-        val isFirst = tbEstC.isNaN()
-        if (isFirst || (seedElapsedSec + dt <= SEED_WINDOW_SEC && seedPowerW.size < SEED_MAX_SAMPLES)) {
-            if (!isFirst) seedElapsedSec += dt
-            seedPowerW.add(pSafe)
-            val typicalPowerW = seedPowerW.sorted().let { 0.5 * (it[(it.size - 1) / 2] + it[it.size / 2]) }
+        if (tbEstC.isNaN()) {
+            // How far the battery is above the ambient depends on its load over the past half hour, which is unknown.
+            // The power right now says nothing about it: launching the app alone draws up to 3 W for some seconds.
+            val pastPowerW = if (isCharging) pSafe else TYPICAL_PAST_POWER_W
             tbEstC = tbMeasC
-            // Bound initial steady-state subtraction so cold-start during fast charging cannot underflow T_amb
-            val maxInitOffset = if (isCharging) 6.0 else 10.0
-            tAmbEstC = tbMeasC - (rTh * typicalPowerW).coerceIn(0.0, maxInitOffset)
+            tAmbEstC = tbMeasC - (rTh * pastPowerW).coerceIn(0.0, 6.0)
             lastTbMeas = tbMeasC
             p00 = 0.25
             p01 = 0.05
-            p11 = if (isCharging) 9.0 else 6.25
+            p11 = if (isCharging) 9.0 else 4.0
             varianceAmbC2 = p11
             return tAmbEstC
         }

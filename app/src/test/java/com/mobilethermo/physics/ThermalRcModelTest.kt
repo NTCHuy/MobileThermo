@@ -6,6 +6,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.sqrt
+import kotlin.math.abs
 
 class ThermalRcModelTest {
 
@@ -79,14 +81,21 @@ class ThermalRcModelTest {
         val pSelf = 1.0
         val dt = 1.0
 
-        // 1. Steady state at T_amb = 22.8 C (T_b = 27.0 C)
+        // 1. Steady state at T_amb = 22.8 C (T_b = 27.0 C). The past load is unknown at the start, so the estimate
+        // begins about 2 C too high; its uncertainty must cover that until the level is found.
+        repeat(1800) {
+            tbTrue = rk4ThermalStep(tbTrue, 22.8, pSelf, rTh, tau, dt)
+            est.update(tbTrue, pSelf, dt, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
+            assertTrue("U95 at $it s", 1.96 * sqrt(est.varianceAmbC2) > abs(est.tAmbEstC - 22.8))
+        }
+        assertEquals(22.8, est.tAmbEstC, 0.5)
+
+        // 2. Ambient step to 27.8 C (+5.0 C) one minute after launch, integrated via continuous RK4
+        est.reset()
         repeat(60) {
             tbTrue = rk4ThermalStep(tbTrue, 22.8, pSelf, rTh, tau, dt)
             est.update(tbTrue, pSelf, dt, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
         }
-        assertEquals(22.8, est.tAmbEstC, 0.35)
-
-        // 2. Ambient step to 27.8 C (+5.0 C) integrated via continuous RK4
         repeat(900) {
             tbTrue = rk4ThermalStep(tbTrue, 27.8, pSelf, rTh, tau, dt)
             est.update(tbTrue, pSelf, dt, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT)
@@ -229,15 +238,24 @@ class ThermalRcModelTest {
     }
 
     @Test
-    fun startingGuess_doesNotDependOnLaunchPowerSpike() {
-        fun guess(power: List<Double>): Double {
-            val e = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
-            power.forEach { e.update(26.3, it, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT) }
-            return e.tAmbEstC
+    fun startingGuess_ignoresLaunchPowerAndCoversTheRoom() {
+        // Redmi Note 13 after 45 minutes of rest: battery 21.6 C, launch power 2.9 W. The app once started at 11.6 C.
+        val rested = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
+        val spike = rested.update(21.6, 2.94, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT)
+        assertEquals("a rested battery is close to the room", 21.0, spike, 2.0)
+        // The same reading at low power gives the same guess
+        val calm = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
+        assertEquals(spike, calm.update(21.6, 0.3, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT), 1e-9)
+        // Power and battery temperature of the first minutes of that session
+        val session = listOf(
+            Triple(2.0, 2.5, 21.6), Triple(15.0, 1.3, 21.6), Triple(29.0, 0.65, 21.6),
+            Triple(64.0, 0.65, 22.2), Triple(64.0, 0.65, 22.4), Triple(10.0, 0.6, 22.6)
+        )
+        for ((seconds, powerW, batteryC) in session) {
+            repeat((seconds * 2).toInt()) {
+                rested.update(batteryC, powerW, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT)
+                assertEquals("room temperature", 21.0, rested.tAmbEstC, 2.0)
+            }
         }
-        // First power samples of the same recording
-        val spike = guess(listOf(1.60, 1.17, 0.51, 0.79, 0.72, 0.60))
-        val calm = guess(listOf(0.51, 0.79, 0.72, 0.60, 0.70, 0.46))
-        assertEquals(calm, spike, 0.5)
     }
 }
