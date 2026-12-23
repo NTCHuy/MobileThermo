@@ -59,7 +59,7 @@ flowchart LR
 | [app/src/test/java/com/mobilethermo/](app/src/test/java/com/mobilethermo/) | Deterministic 93-test JVM JUnit4 & Robolectric verification suite (physics, FMCW multipath & glitch recovery, async audio lifecycle, catalog redirects & matching, Thermal-RC engine & RK4 plant, RX/TX error guards, atomic calibration rollback, input/CSV/TTL helpers, and zero-sensor UI checks) | 
 | [paper/](paper/) | Typeset 3-page scientific paper ([MobileThermo_Paper.pdf](paper/MobileThermo_Paper.pdf) & [MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)) | 
 | [docs/](docs/) | [Architecture](docs/ARCHITECTURE.md), [Branding](docs/BRANDING.md), and visual assets | 
-| [AUDIT_REPORT.md](AUDIT_REPORT.md) | v1.0.5 / v1.0.4 audit remediation & verification report (with historical v1.0.0 summary) | 
+| [AUDIT_REPORT.md](AUDIT_REPORT.md) | v1.0.7–v1.0.4 audit remediation & verification report (with historical v1.0.0 summary) | 
 
 ## Quick Start & Build
 
@@ -153,13 +153,13 @@ where $`a_0 \dots a_{15}`$ are Cramer's 16 empirical coefficients (implemented v
 
 ##### 2.2 Near-Ultrasonic Phase Interferometry
 
-For a speaker-to-microphone acoustic propagation path of length $L$ (typically $0.10\text{–}0.15\text{ m}$ across a stereo chassis), a temperature change of $\Delta T = 0.1\text{ K}$ alters time-of-flight by only $\Delta\tau \approx 69.3\text{ ns}$ — requiring $>14.4\text{ MHz}$ sampling for direct pulse ToF. Instead, MobileThermo radiates a low-amplitude ($\le -17\text{ to }-31\text{ dBFS}$) high-frequency signal in `14.0–21.0 kHz` (`HIGH`, faintly audible, 6 dB louder) or `17.0–21.0 kHz` (`SILENT`, inaudible to most adults, though children and pets may still perceive high frequencies) and tracks carrier phase over ~85–100 ms frames at $48\text{ kHz}$ [\[3\]](#ref-3), [\[4\]](#ref-4):
+For a speaker-to-microphone acoustic propagation path of length $L$ (typically $0.10\text{–}0.15\text{ m}$ across a stereo chassis), a temperature change of $\Delta T = 0.1\text{ K}$ alters time-of-flight by only $\Delta\tau \approx 69.3\text{ ns}$ — requiring $>14.4\text{ MHz}$ sampling for direct pulse ToF. Instead, MobileThermo radiates a low-amplitude chirp in `14.0–21.0 kHz` (`HIGH`, $\le -11\text{ to }-25\text{ dBFS}$, faintly audible; `SILENT` `17.0–21.0 kHz` at $\le -17\text{ to }-31\text{ dBFS}$ is inaudible to most adults, though children and pets may still perceive it) and tracks the inter-microphone delay over ~170 ms windows at $48\text{ kHz}$ [\[3\]](#ref-3), [\[4\]](#ref-4):
 
 ```math
 \Delta\phi = 2\pi f_0 L \left(\frac{1}{c_0} - \frac{1}{c(T)}\right) \approx \underbrace{\frac{2\pi f_0 L}{c_0^2}\left(\frac{\partial c}{\partial T}\right)_{x_w}}_{S_\phi} \Delta T
 ```
 
-Because 4–7 kHz of bandwidth cannot resolve close reflections ($c/B = 8.6\text{ cm}$ for `SILENT`, $4.9\text{ cm}$ for `HIGH`), these bands output relative $\Delta T$ only; direct beat-frequency $T_{\mathrm{amb}}$ and atomic $d_{\mathrm{STMDD}}$ calibration are restricted strictly to multipath-gated `WIDE` (1–21 kHz, $B = 20\text{ kHz}$).
+The delay change is a weighted fit of the $\text{far}\times\text{conj}(\text{near})$ cross-spectrum against a stored reference, so it needs neither chirp synchronization nor phase unwrapping. Because 7 kHz and 4 kHz bandwidth cannot resolve close reflections ($c/B = 4.9$ and $8.6\text{ cm}$), `HIGH` and `SILENT` output relative $\Delta T$ only; direct beat-frequency $T_{\mathrm{amb}}$ and atomic $d_{\mathrm{STMDD}}$ calibration are restricted strictly to multipath-gated `WIDE` (1–21 kHz, $B = 20\text{ kHz}$).
 
 **Table I — Exact Acoustic Phase Sensitivity (**$T_0 = 20^\circ\text{C}$**,** $50\%$ **RH,** $c_0 = 343.985\text{ m/s}$**):**
 
@@ -243,7 +243,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 
 ## Verification & Audit
 
-* **JVM Physics, Catalog & Robolectric Suite (93 tests):** Deterministic unit tests covering `AcousticPhysicsTest`, `FmcwChirpProcessorTest`, `AcousticReadGuardTest`, `AcousticLifecycleTest`, `UltrasonicRecorderTest`, `ThermalRcModelTest`, `ThermalRcEngineTest`, `SensorFusionTest`, `DeviceHardwareCatalogTest`, `PhoneCatalogRepositoryTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
+* **JVM Physics, Catalog & Robolectric Suite (93 tests):** Deterministic unit tests covering `AcousticPhysicsTest`, `FmcwChirpProcessorTest`, `AcousticReadGuardTest`, `AcousticLifecycleTest`, `UltrasonicRecorderTest`, `RecordingControlsTest`, `ThermalRcModelTest`, `ThermalRcEngineTest`, `SensorFusionTest`, `DeviceHardwareCatalogTest`, `PhoneCatalogRepositoryTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
 
 * **Strict Android Lint:** `0` errors on both `lintDebug` and `lintVitalRelease` (`abortOnError = true`).
 

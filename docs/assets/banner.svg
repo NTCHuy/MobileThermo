@@ -65,7 +65,7 @@
   </text>
   <rect x="498" y="75" width="78" height="28" rx="14" fill="#131A22" stroke="#38BDF8" stroke-width="1.2"/>
   <text x="537" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" fill="#38BDF8">
-    v1.0.3
+    v1.0.7
   </text>
 
   <text x="176" y="138" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#94A3B8">
@@ -76,7 +76,7 @@
   <g transform="translate(888, 66)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
     <rect x="0" y="0" width="244" height="84" rx="12" fill="#131A22" stroke="#1E293B" stroke-width="1.2"/>
     <text x="16" y="25" font-size="11" fill="#64748B" letter-spacing="1">INTERFEROMETER</text>
-    <text x="16" y="47" font-size="15" font-weight="600" fill="#38BDF8">14.0&#8211;20.5 kHz CW</text>
+    <text x="16" y="47" font-size="15" font-weight="600" fill="#38BDF8">14&#8211;21 kHz FMCW / CW</text>
     <text x="16" y="69" font-size="11.5" fill="#10B981">1&#963; RSS = 0.44 K &#183; 0 TELEMETRY</text>
   </g>
 
