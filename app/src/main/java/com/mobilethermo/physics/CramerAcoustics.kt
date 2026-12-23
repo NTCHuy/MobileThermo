@@ -418,10 +418,11 @@ class LockInDemodulator(
     ): FrameResult {
         val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
 
-        val extGlitch = externalGlitchFlag.getAndSet(false)
-        var glitchRejected = extGlitch
+        var glitchRejected = false
         val targetZeroGen = pendingZeroGen.get()
         if (locked) {
+            val extGlitch = externalGlitchFlag.getAndSet(false)
+            glitchRejected = extGlitch
             val magJump = !extGlitch && emaInit && emaMag > 1e-6 &&
                 (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
 

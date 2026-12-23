@@ -652,6 +652,29 @@ private fun HudActionPill(
     }
 }
 
+internal fun sanitizeTempInput(raw: String): String? {
+    val maxLen = if (raw.startsWith("-")) 8 else 7
+    if (raw.length > maxLen) return null
+    var seenDecimal = false
+    for (i in raw.indices) {
+        val ch = raw[i]
+        when {
+            ch.isDigit() -> Unit
+            ch == '-' -> if (i != 0) return null
+            ch == '.' || ch == ',' -> {
+                if (seenDecimal) return null
+                seenDecimal = true
+            }
+            else -> return null
+        }
+    }
+    return raw
+}
+
+internal fun toggleTempSign(current: String): String {
+    return if (current.startsWith("-")) current.drop(1) else "-$current"
+}
+
 @Composable
 private fun CalibrationDialog(
     state: ThermoUiState,
@@ -808,13 +831,7 @@ private fun CalibrationDialog(
                             role = Role.Button,
                             onClickLabel = "Toggle negative sign",
                             onClick = {
-                                refInput = if (refInput.startsWith("-")) {
-                                    refInput.drop(1)
-                                } else if (refInput.length < 7) {
-                                    "-$refInput"
-                                } else {
-                                    refInput
-                                }
+                                refInput = toggleTempSign(refInput)
                             }
                         ),
                     contentAlignment = Alignment.Center
@@ -848,9 +865,7 @@ private fun CalibrationDialog(
                         BasicTextField(
                             value = refInput,
                             onValueChange = { raw ->
-                                if (raw.length <= 7 && raw.all { ch -> ch.isDigit() || ch == '.' || ch == ',' || ch == '-' }) {
-                                    refInput = raw
-                                }
+                                sanitizeTempInput(raw)?.let { refInput = it }
                             },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),

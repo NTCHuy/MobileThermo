@@ -35,6 +35,23 @@ class PhoneCatalogRepository(private val context: Context) {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 12_000
         private const val MAX_RESPONSE_BYTES = 5 * 1024 * 1024 // 5 MB safety cap
+        private val ALLOWED_GITHUB_REDIRECT_HOSTS = setOf(
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com"
+        )
+
+        internal fun validateRedirectTarget(originalUrl: String, finalUrl: URL): String? {
+            if (!finalUrl.protocol.equals("https", ignoreCase = true)) {
+                return "Redirect downgraded from HTTPS"
+            }
+            if (originalUrl == GITHUB_CATALOG_URL) {
+                val finalHost = finalUrl.host.lowercase(Locale.US)
+                if (finalHost !in ALLOWED_GITHUB_REDIRECT_HOSTS) {
+                    return "Untrusted redirect host: $finalHost"
+                }
+            }
+            return null
+        }
     }
 
     private val cacheFile: File
@@ -100,15 +117,9 @@ class PhoneCatalogRepository(private val context: Context) {
                 }
             }
             val code = conn.responseCode
-            val finalUrl = conn.url
-            if (!finalUrl.protocol.equals("https", ignoreCase = true)) {
-                return@withContext Result.failure(IOException("Redirect downgraded from HTTPS"))
-            }
-            if (urlString == GITHUB_CATALOG_URL) {
-                val finalHost = finalUrl.host.lowercase(Locale.US)
-                if (finalHost != "raw.githubusercontent.com" && !finalHost.endsWith(".githubusercontent.com")) {
-                    return@withContext Result.failure(IOException("Untrusted redirect host: $finalHost"))
-                }
+            val redirectError = validateRedirectTarget(urlString, conn.url)
+            if (redirectError != null) {
+                return@withContext Result.failure(IOException(redirectError))
             }
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED && hasCachedRemoteCatalog()) {
                 metaPrefs.edit().putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis()).apply()

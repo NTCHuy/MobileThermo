@@ -168,6 +168,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "MT-AudioLifecycle").apply { isDaemon = true }
     }
+    @Volatile private var released = false
     private var callbackThread: HandlerThread? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
@@ -313,6 +314,10 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     /** Serialized off-main-thread start so native AudioRecord/AudioTrack probing never stalls the UI. */
     fun startAsync(sweepFirst: Boolean = true, onComplete: ((Boolean) -> Unit)? = null) {
+        if (released) {
+            onComplete?.invoke(false)
+            return
+        }
         val preflight = preflightStatus()
         if (preflight != null) {
             _reading.value = AcousticReading(status = preflight, chirpBand = activeChirpBand)
@@ -321,7 +326,7 @@ class AcousticInterferometerEngine(private val context: Context) {
         }
         runCatching {
             lifecycleExecutor.execute {
-                val ok = start(sweepFirst)
+                val ok = if (released) false else start(sweepFirst)
                 onComplete?.invoke(ok)
             }
         }.onFailure {
@@ -331,6 +336,7 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     /** Serialized off-main-thread stop so thread joins never block onStop() or UI taps. */
     fun stopAsync(finalStatus: Status = Status.IDLE) {
+        if (released) return
         runCatching {
             lifecycleExecutor.execute {
                 stopInternal(finalStatus)
@@ -340,6 +346,7 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start(sweepFirst: Boolean = true): Boolean = lifecycleLock.withLock {
+        if (released) return false
         if (running.get()) return true
         if (!hasRecordPermission()) {
             _reading.value = AcousticReading(status = Status.PERMISSION_DENIED, chirpBand = activeChirpBand)
@@ -503,8 +510,9 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     fun release() {
+        released = true
+        lifecycleExecutor.shutdownNow()
         stopInternal(Status.IDLE)
-        lifecycleExecutor.shutdown()
     }
 
     private fun stopInternal(finalStatus: Status) {
@@ -615,6 +623,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                     if (wave !== lastWave) {
                         lastWave = wave
                         chirpCursor = 0
+                        rampGain = 0.0
                     }
                     val wLen = wave.size
                     if (chirpCursor >= wLen) chirpCursor = 0

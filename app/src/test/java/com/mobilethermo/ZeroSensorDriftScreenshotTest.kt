@@ -178,5 +178,32 @@ class ZeroSensorDriftScreenshotTest {
         assertTrue("CLEAR must wipe referenceTempC", cleared.referenceTempC.isNaN())
         assertTrue("CLEAR with BATT OFF must wipe stale anchored ambientTempC", cleared.ambientTempC.isNaN())
         assertFalse("CLEAR must remove persisted ref_temp_c", prefs.contains("ref_temp_c_$profileId"))
+        assertFalse("CLEAR must remove persisted rc_bias_ts_ms", prefs.contains("rc_bias_ts_ms_$profileId"))
+    }
+
+    @Test
+    fun helpers_sanitizeTempInputCsvMetaAndRcBiasTtl() {
+        // Temperature input validation & sign toggle (including 7-char positive values)
+        assertEquals("-20.5", com.mobilethermo.ui.sanitizeTempInput("-20.5"))
+        assertEquals("22,5", com.mobilethermo.ui.sanitizeTempInput("22,5"))
+        assertEquals(null, com.mobilethermo.ui.sanitizeTempInput("--1"))
+        assertEquals(null, com.mobilethermo.ui.sanitizeTempInput("1-2"))
+        assertEquals(null, com.mobilethermo.ui.sanitizeTempInput("1.2.3"))
+        assertEquals(null, com.mobilethermo.ui.sanitizeTempInput("1,2.3"))
+        assertEquals("-12.3456", com.mobilethermo.ui.toggleTempSign("12.3456"))
+        assertEquals("12.3456", com.mobilethermo.ui.toggleTempSign("-12.3456"))
+        assertEquals("-12.3456", com.mobilethermo.ui.sanitizeTempInput("-12.3456"))
+
+        // CSV metadata sanitization blocks delimiters and leading formula characters
+        assertEquals("SUM(A1)", MobileThermoViewModel.sanitizeCsvMeta("=SUM(A1)"))
+        assertEquals("1 2 3  x", MobileThermoViewModel.sanitizeCsvMeta("-1+2,3\n\"x\""))
+        assertEquals("Galaxy S24 - Ultra", MobileThermoViewModel.sanitizeCsvMeta("Galaxy S24 - Ultra"))
+
+        // Cross-session rcBiasC TTL (24 hours)
+        val now = 1_700_000_000_000L
+        assertFalse(MobileThermoViewModel.isRcBiasFresh(0L, now))
+        assertFalse(MobileThermoViewModel.isRcBiasFresh(now + 1_000L, now))
+        assertTrue(MobileThermoViewModel.isRcBiasFresh(now - MobileThermoViewModel.RC_BIAS_TTL_MS, now))
+        assertFalse(MobileThermoViewModel.isRcBiasFresh(now - MobileThermoViewModel.RC_BIAS_TTL_MS - 1L, now))
     }
 }

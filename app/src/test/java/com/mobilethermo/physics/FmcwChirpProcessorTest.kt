@@ -589,4 +589,41 @@ class FmcwChirpProcessorTest {
         assertTrue(windRes.stereoSeparated)
         assertTrue("Uncorrelated low-frequency wind buffeting must trigger wind flag", windRes.windDetected)
     }
+
+    @Test
+    fun fmcw_externalGlitchDuringUnlockedFramePersistsUntilNextLock() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.030
+        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val nearAir = periodicFractionalDelay(tx, 3950.0 + (nearD / c20) * fs)
+        val farAir = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD) / c20) * fs)
+
+        repeat(10) {
+            proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+        }
+        proc.zeroBaseline()
+        proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+
+        // Underrun occurs during an unlocked silence frame
+        proc.markExternalGlitch()
+        val silentBlock = DoubleArray(proc.frameSamples)
+        val unlocked = proc.pushStereoBlock(silentBlock, silentBlock, nominalPathLengthM = trueD)
+        assertFalse(unlocked.isLocked)
+
+        // Next locked frame arrives with a shifted steady-state phase; preserved flag must re-anchor cleanly
+        val shiftedFar = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD + 0.0025) / c20) * fs)
+        var reanchored = unlocked
+        for (i in 0 until 12) {
+            reanchored = proc.pushStereoBlock(
+                combineWeighted(0.70 to nearAir),
+                combineWeighted(0.35 to shiftedFar),
+                nominalPathLengthM = trueD
+            )
+            if (reanchored.isLocked) break
+        }
+        assertTrue("Expected FMCW lock to resume after silence", reanchored.isLocked)
+        assertEquals(0.0, reanchored.deltaPhaseFromZeroRad, 0.05)
+    }
 }
