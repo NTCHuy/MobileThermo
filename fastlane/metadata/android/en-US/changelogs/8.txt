@@ -1,0 +1,7 @@
+v1.0.7 release:
+- Much steadier ΔT with sound on; new default band 14-21 kHz (faintly audible)
+- ΔT pauses (ECHO · HOLD) while a face or hand is close to the phone
+- Battery temperature no longer shows an old reading
+- Better starting room temperature and a stricter BATT LOCKED
+- REC button: share up to 60 s of 14-21 kHz sound, never speech
+- Please run CAL d again if you use WIDE

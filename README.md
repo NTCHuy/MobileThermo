@@ -267,7 +267,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
   title     = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
   author    = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
   year      = {2026},
-  version   = {1.0.6},
+  version   = {1.0.7},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.25453521},
   url       = {https://github.com/NTCHuy/MobileThermo},
