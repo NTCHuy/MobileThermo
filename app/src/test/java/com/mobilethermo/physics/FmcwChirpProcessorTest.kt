@@ -637,6 +637,105 @@ class FmcwChirpProcessorTest {
         assertEquals("Change during the gap must not be lost", 5.0, deltaT, 0.3)
     }
 
+    /**
+     * Phone with a 15 cm path. [close] is an echo from something beside the phone: gain relative to the direct sound
+     * to extra path in m. [person] is somebody's distance in the room, whose echoes are as strong as the direct sound,
+     * as measured on a Redmi Note 13.
+     */
+    private inner class Scene(val proc: FmcwChirpProcessor) {
+        private val tx = proc.txWaveform
+        private val startC = 20.0
+
+        fun push(tempC: Double, close: Pair<Double, Double>? = null, person: Double? = null): FmcwChirpProcessor.FmcwFrameResult {
+            // Constant water content, so only temperature changes
+            val rh = 0.50 * Math.exp(-0.0607 * (tempC - startC))
+            val c = CramerAcoustics.speedOfSoundMps(tempC = tempC, rhFraction = rh)
+            fun path(gain: Double, metres: Double) = gain to periodicFractionalDelay(tx, 3950.0 + metres / c * fs)
+            val near = arrayListOf(path(0.70, 0.03))
+            val far = arrayListOf(path(0.35, 0.18), path(0.10, 0.18 + 0.25)) // constant desk echo
+            close?.let { (gain, extra) ->
+                far += path(0.35 * gain, 0.18 + extra)
+                near += path(0.10 * gain, 0.03 + 2.0 * extra)
+            }
+            for (wall in listOf(1.1, 1.7, 2.6)) {
+                far += path(0.30, 0.18 + wall + (person ?: 0.0))
+            }
+            return proc.pushStereoBlock(
+                combineWeighted(*near.toTypedArray()),
+                combineWeighted(*far.toTypedArray()),
+                nominalPathLengthM = 0.150
+            )
+        }
+
+        fun deltaT(r: FmcwChirpProcessor.FmcwFrameResult) = CramerAcoustics.deltaTFromPhaseShiftRad(
+            deltaPhiRad = r.deltaPhaseFromZeroRad,
+            pathLengthM = 0.150,
+            freqHz = ChirpBand.HIGH.centerFreqHz,
+            refTempC = startC
+        )
+    }
+
+    private fun quietScene(frames: Int = 120): Scene {
+        val scene = Scene(FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.HIGH))
+        repeat(12) { scene.push(20.0) }
+        scene.proc.zeroBaseline()
+        repeat(frames) { assertFalse("Nothing moved", scene.push(20.0).sceneDisturbed) }
+        return scene
+    }
+
+    @Test
+    fun fmcw_personElsewhereInTheRoomIsNotReportedAsEcho() {
+        // Redmi Note 13 recording: comparing all room echoes showed ECHO 79% of the time with nobody close
+        val scene = quietScene()
+        for (i in 0 until 120) {
+            val r = scene.push(20.0, person = 0.004 * i)
+            assertFalse("frame $i", r.sceneDisturbed)
+            assertEquals("frame $i", 0.0, scene.deltaT(r), 0.4)
+        }
+    }
+
+    @Test
+    fun fmcw_roomWarmingWithConstantEchoIsNotReportedAsEcho() {
+        val scene = quietScene()
+        for (i in 1..120) assertFalse("frame $i", scene.push(20.0 + 6.0 * i / 120).sceneDisturbed)
+        assertEquals(6.0, scene.deltaT(scene.push(26.0)), 0.4)
+    }
+
+    @Test
+    fun fmcw_faceCloseToThePhoneHoldsDeltaTAndLosesNothing() {
+        // The recording swung by 2.8 K here, because the tracker adopted the face as its new reference after 5 s
+        val scene = quietScene()
+        for (i in 0 until 130) {
+            val r = scene.push(20.0 + 2.0 * i / 130, close = 0.6 to 0.11 + 0.03 * sin(i * 0.15))
+            if (i >= 8) {
+                assertTrue("frame $i must show ECHO", r.sceneDisturbed)
+                assertEquals("frame $i must be held", 0.0, scene.deltaT(r), 0.4)
+            }
+        }
+        var r = scene.push(22.0)
+        repeat(25) { r = scene.push(22.0) }
+        assertFalse("ECHO must clear when the face is gone", r.sceneDisturbed)
+        assertEquals("The room warmed by 2 K meanwhile", 2.0, scene.deltaT(r), 0.3)
+    }
+
+    @Test
+    fun fmcw_objectLeftBesideThePhoneBecomesTheNewReferenceUntilItIsRemoved() {
+        val scene = quietScene()
+        val mug = 0.6 to 0.11
+        var r = scene.push(20.0, close = mug)
+        repeat(30) { r = scene.push(20.0, close = mug) }
+        assertTrue(r.sceneDisturbed)
+        repeat(130) { r = scene.push(20.0, close = mug) }
+        assertFalse("A steady new scene must end the hold", r.sceneDisturbed)
+        assertEquals("Placing the mug is no temperature change", 0.0, scene.deltaT(r), 0.4)
+        for (i in 1..60) r = scene.push(20.0 + 3.0 * i / 60, close = mug)
+        repeat(10) { r = scene.push(23.0, close = mug) }
+        assertEquals("Warming is still measured", 3.0, scene.deltaT(r), 0.6)
+        repeat(30) { r = scene.push(23.0) }
+        assertFalse(r.sceneDisturbed)
+        assertEquals("The first reference is back, without the mug's error", 3.0, scene.deltaT(r), 0.3)
+    }
+
     /** Phone whose speaker fades above 14.5 kHz, with microphone self-noise and a room echo. Air stays at 26 C. */
     private class WeakSpeakerPhone(tx: DoubleArray, fs: Int, private val noiseRms: Double, seed: Long) {
         private val rng = java.util.Random(seed)

@@ -24,6 +24,10 @@ import kotlin.math.sqrt
  *   arrivals further than about one resolution cell (c / bandwidth) are suppressed.
  * - Recovery: dTau is always measured from the reference, never accumulated, so a change that
  *   happened while a frame was rejected is still visible once good frames return.
+ * - Close objects: an object within about 20 cm reflects sound that arrives within one resolution cell of the
+ *   direct path and shifts the fit by several kelvin. No gate can separate it, so dTau is held while the early
+ *   echoes differ from the reference. Earlier references are kept: once the object leaves, the original one
+ *   matches again and nothing is lost.
  */
 class CrossSpectrumDelayTracker(
     private val sampleRateHz: Int,
@@ -40,7 +44,7 @@ class CrossSpectrumDelayTracker(
         val snrDb: Double,
         val rightIsFar: Boolean,
         val isTracking: Boolean,
-        /** Echo pattern no longer matches the reference (moving person, hand, phone relocated). */
+        /** Something close to the phone changed the early echoes; [deltaTauSec] is held at its last good value. */
         val sceneDisturbed: Boolean,
         /** Incremented when a persistent scene change forced a new reference. */
         val referenceGen: Int
@@ -55,8 +59,19 @@ class CrossSpectrumDelayTracker(
         private const val CLUTTER_REL_POWER = 0.03
         private const val NOISE_SMOOTH_BINS = 12
         private const val MIN_TRACK_SNR_DB = 12.0
-        private const val DISTURBED_REL_POWER = 0.06
-        private const val REREFERENCE_FRAMES = 60
+
+        // Share of early-echo energy that differs from the reference. Redmi Note 13 recording: a face close to the
+        // phone gives 0.19-0.93, a person moving elsewhere in the room at most 0.06.
+        private const val DISTURBED_REL_POWER = 0.10
+        private const val SETTLED_REL_POWER = 0.07
+        private const val SETTLED_FRAMES = 6
+        private const val EARLY_ECHO_SEC = 1.2e-3 // echoes with up to about 40 cm extra path
+        private const val HISTORY_FRAMES = 10
+
+        // A new scene replaces the reference after it was steady as long as the old one, within these limits
+        private const val REREFERENCE_MIN_FRAMES = 40
+        private const val REREFERENCE_MAX_FRAMES = 240
+        private const val MAX_REFERENCES = 4
         private const val MAX_ABS_DTAU_CYCLES = 0.48
         private const val DELAY_PER_KELVIN = 0.00172 // -(dTau/dT)/tau of air near room temperature
         private const val WALK_K_PER_SQRT_S = 0.12
@@ -94,14 +109,22 @@ class CrossSpectrumDelayTracker(
     private val noiseR = DoubleArray(bins)
 
     // Reference: full (all echoes) and gated around the direct path
-    private val refRe = DoubleArray(bins)
-    private val refIm = DoubleArray(bins)
-    private val gateRe = DoubleArray(bins)
-    private val gateIm = DoubleArray(bins)
+    private class Reference(bins: Int) {
+        val re = DoubleArray(bins)
+        val im = DoubleArray(bins)
+        val gateRe = DoubleArray(bins)
+        val gateIm = DoubleArray(bins)
+        var frames = 0
+        var goodFrames = 0
+        var tauOffset = 0.0
+        var sceneVar = 0.0
+    }
+
+    private val references = ArrayList<Reference>()
+    private var ref = Reference(bins)
     private val weight = DoubleArray(bins)
     private val projRe = DoubleArray(bins)
     private val projIm = DoubleArray(bins)
-    private var refFrames = 0
     private var referenceReady = false
     private var referenceGen = 0
     private var directLagSec = Double.NaN
@@ -111,26 +134,35 @@ class CrossSpectrumDelayTracker(
     private val candRe = DoubleArray(bins)
     private val candIm = DoubleArray(bins)
     private var candFrames = 0
+    private var held = false
+    private var settledFrames = 0
+
+    // Newest dTau values, so that the frames in which an object was already approaching can be undone
+    private val history = DoubleArray(HISTORY_FRAMES)
+    private var historyCount = 0
 
     private val lagRe = DoubleArray(Radix2Fft.nextPow2(bins * 4))
     private val lagIm = DoubleArray(lagRe.size)
+    private val curLagRe = DoubleArray(lagRe.size)
+    private val curLagIm = DoubleArray(lagRe.size)
 
     private var tau = 0.0
     private var tauVar = 0.0
     private var innovationEma = 0.0
     private var disturbanceEma = 0.0
-    private var tauOffset = 0.0
-    private var sceneVar = 0.0
     private var noiseRatioEma = Double.NaN
     private var hasState = false
 
     fun reset() {
-        refRe.fill(0.0); refIm.fill(0.0)
-        refFrames = 0
+        references.clear()
+        ref = Reference(bins)
         referenceReady = false
         candFrames = 0
+        held = false
+        settledFrames = 0
+        historyCount = 0
         directLagSec = Double.NaN
-        tau = 0.0; tauVar = 0.0; tauOffset = 0.0; sceneVar = 0.0
+        tau = 0.0; tauVar = 0.0
         innovationEma = 0.0; disturbanceEma = 0.0
         hasState = false
         noiseRatioEma = Double.NaN
@@ -138,7 +170,9 @@ class CrossSpectrumDelayTracker(
 
     /** The caller re-zeroed: uncertainty carried over from earlier scene changes no longer applies. */
     fun onZeroed() {
-        sceneVar = 0.0
+        // What was unknown between the current reference and zero is now unknown between zero and the other ones
+        for (r in references) if (r !== ref) r.sceneVar += ref.sceneVar
+        ref.sceneVar = 0.0
     }
 
     /**
@@ -150,60 +184,73 @@ class CrossSpectrumDelayTracker(
 
         if (!referenceReady) {
             // Noise-only audio (muted speaker, chirp not started yet) never yields a usable reference
-            if (refFrames >= REFERENCE_RESTART_FRAMES) refFrames = 0
-            accumulate(refRe, refIm, refFrames, 0.0)
-            refFrames++
-            referenceReady = refFrames >= REFERENCE_FRAMES &&
+            if (ref.frames >= REFERENCE_RESTART_FRAMES) ref.frames = 0
+            accumulate(ref.re, ref.im, ref.frames, 0.0)
+            ref.frames++
+            referenceReady = ref.frames >= REFERENCE_FRAMES &&
                 buildGate(nominalPathM, speedMps) &&
                 gatedReferenceSnr() >= MIN_REFERENCE_SNR
             if (!referenceReady) {
                 directLagSec = Double.NaN
-                return estimate(-100.0, tracking = false, disturbed = false)
+                return estimate(-100.0, tracking = false)
+            }
+            references.add(ref)
+        }
+
+        val local = delayFromReference()
+        val snrDb = lastSnrDb
+        if (!(snrDb >= MIN_TRACK_SNR_DB)) {
+            tauVar += processNoise(nominalPathM, speedMps, 1.0)
+            return estimate(snrDb, tracking = false)
+        }
+
+        toLagDomain(curRe, curIm, curLagRe, curLagIm)
+        val excess = earlyEchoChange(ref.re, ref.im, ref.frames, local)
+        disturbanceEma += 0.25 * (excess - disturbanceEma)
+        if (!held && disturbanceEma > DISTURBED_REL_POWER) startHold()
+
+        if (held) {
+            tauVar += processNoise(nominalPathM, speedMps, 1.0)
+            if (disturbanceEma < SETTLED_REL_POWER) settledFrames++ else settledFrames = 0
+            if (settledFrames >= SETTLED_FRAMES) {
+                endHold()
+            } else {
+                if (!returnToEarlierReference()) trackSceneChange(nominalPathM, speedMps)
+                return estimate(snrDb, tracking = true)
             }
         }
 
+        updateFilter(local + ref.tauOffset, lastSigmaTau, excess, transientPhaseVar(), nominalPathM, speedMps)
+        history[historyCount++ % HISTORY_FRAMES] = tau
+        ref.goodFrames++
+        if (ref.frames < REFERENCE_MAX_FRAMES && disturbanceEma < SETTLED_REL_POWER) {
+            accumulate(ref.re, ref.im, ref.frames, local)
+            ref.frames++
+            if (ref.frames % 8 == 0) buildGate(nominalPathM, speedMps)
+        }
+        return estimate(snrDb, tracking = true)
+    }
+
+    /** Delay change of the current frame against [ref]; also sets [lastSnrDb] and [lastSigmaTau]. */
+    private fun delayFromReference(): Double {
         // Weights: measured noise plus clutter proportional to the reference, so strong bins are whitened
         for (i in 0 until bins) {
-            val g2 = gateRe[i] * gateRe[i] + gateIm[i] * gateIm[i]
+            val g2 = ref.gateRe[i] * ref.gateRe[i] + ref.gateIm[i] * ref.gateIm[i]
             weight[i] = taper[i] / (varC[i] + CLUTTER_REL_POWER * g2 + 1e-300)
         }
         // The echoes outside the gate shift the fit slightly even at zero change. Solving the reference
         // against itself with the same weights measures that shift; without it, refining the reference drifts.
-        val selfBias = solveDelay(refRe, refIm)
-        val local = solveDelay(curRe, curIm) - selfBias
-        val snrDb = lastSnrDb
-        if (!(snrDb >= MIN_TRACK_SNR_DB)) {
-            tauVar += processNoise(nominalPathM, speedMps, 1.0)
-            return estimate(snrDb, tracking = false, disturbed = false)
-        }
-
-        // Unexplained energy against the full reference = moving echoes / relocated phone
-        val excess = excessResidual(local)
-        disturbanceEma += 0.25 * (excess - disturbanceEma)
-        val disturbed = disturbanceEma > DISTURBED_REL_POWER
-
-        updateFilter(local + tauOffset, lastSigmaTau, excess, transientPhaseVar(), nominalPathM, speedMps)
-
-        if (!disturbed) {
-            candFrames = 0
-            if (refFrames < REFERENCE_MAX_FRAMES) {
-                accumulate(refRe, refIm, refFrames, local)
-                refFrames++
-                if (refFrames % 8 == 0) buildGate(nominalPathM, speedMps)
-            }
-        } else {
-            trackSceneChange(nominalPathM, speedMps)
-        }
-        return estimate(snrDb, tracking = true, disturbed = disturbed)
+        val selfBias = solveDelay(ref.re, ref.im)
+        return solveDelay(curRe, curIm) - selfBias
     }
 
-    private fun estimate(snrDb: Double, tracking: Boolean, disturbed: Boolean) = Estimate(
+    private fun estimate(snrDb: Double, tracking: Boolean) = Estimate(
         deltaTauSec = if (rightIsFar) tau else -tau,
-        sigmaTauSec = sqrt(tauVar + sceneVar),
+        sigmaTauSec = sqrt(tauVar + ref.sceneVar),
         snrDb = snrDb,
         rightIsFar = rightIsFar,
         isTracking = tracking,
-        sceneDisturbed = disturbed,
+        sceneDisturbed = tracking && held,
         referenceGen = referenceGen
     )
 
@@ -268,15 +315,13 @@ class CrossSpectrumDelayTracker(
     /** Locate the direct arrival in the lag domain and keep only the reference energy around it. */
     private fun buildGate(nominalPathM: Double, speedMps: Double): Boolean {
         val n = lagRe.size
-        lagRe.fill(0.0); lagIm.fill(0.0)
         var meanPow = 0.0
-        for (i in 0 until bins) meanPow += refRe[i] * refRe[i] + refIm[i] * refIm[i]
+        for (i in 0 until bins) meanPow += ref.re[i] * ref.re[i] + ref.im[i] * ref.im[i]
         meanPow /= bins
         if (!(meanPow > 0.0)) return false
-        for (i in 0 until bins) {
-            lagRe[i] = refRe[i]
-            lagIm[i] = refIm[i]
-        }
+        lagRe.fill(0.0); lagIm.fill(0.0)
+        ref.re.copyInto(lagRe)
+        ref.im.copyInto(lagIm)
         Radix2Fft.transform(lagRe, lagIm, inverse = true)
         val lagStep = 1.0 / (n * binHz)
         if (directLagSec.isNaN()) {
@@ -284,10 +329,10 @@ class CrossSpectrumDelayTracker(
             val sRe = DoubleArray(n)
             val sIm = DoubleArray(n)
             for (i in 0 until bins) {
-                val p = refRe[i] * refRe[i] + refIm[i] * refIm[i]
+                val p = ref.re[i] * ref.re[i] + ref.im[i] * ref.im[i]
                 val g = taper[i] * taper[i] / sqrt(p + 0.05 * meanPow)
-                sRe[i] = refRe[i] * g
-                sIm[i] = refIm[i] * g
+                sRe[i] = ref.re[i] * g
+                sIm[i] = ref.im[i] * g
             }
             Radix2Fft.transform(sRe, sIm, inverse = true)
             val expected = nominalPathM / speedMps
@@ -316,8 +361,8 @@ class CrossSpectrumDelayTracker(
         }
         Radix2Fft.transform(lagRe, lagIm, inverse = false)
         for (i in 0 until bins) {
-            gateRe[i] = lagRe[i]
-            gateIm[i] = lagIm[i]
+            ref.gateRe[i] = lagRe[i]
+            ref.gateIm[i] = lagIm[i]
         }
         return true
     }
@@ -327,12 +372,12 @@ class CrossSpectrumDelayTracker(
         var signal = 0.0
         var noise = 0.0
         for (i in 0 until bins) {
-            signal += (gateRe[i] * gateRe[i] + gateIm[i] * gateIm[i]) / varC[i]
+            signal += (ref.gateRe[i] * ref.gateRe[i] + ref.gateIm[i] * ref.gateIm[i]) / varC[i]
             noise += 1.0
         }
         // Mean power of a raised-cosine gate is 3/8 of its full width; frames overlap by one period
         val gateFraction = 0.375 * (2.0 * GATE_HALF_WIDTH_CELLS / bandwidthHz) * binHz
-        val independentFrames = max(1.0, refFrames * 0.5)
+        val independentFrames = max(1.0, ref.frames * 0.5)
         return signal * independentFrames / max(noise * gateFraction, 1e-300)
     }
 
@@ -342,8 +387,8 @@ class CrossSpectrumDelayTracker(
     /** Maximum-likelihood delay change of a cross-spectrum against the gated reference. */
     private fun solveDelay(re: DoubleArray, im: DoubleArray): Double {
         for (i in 0 until bins) {
-            projRe[i] = weight[i] * (re[i] * gateRe[i] + im[i] * gateIm[i])
-            projIm[i] = weight[i] * (im[i] * gateRe[i] - re[i] * gateIm[i])
+            projRe[i] = weight[i] * (re[i] * ref.gateRe[i] + im[i] * ref.gateIm[i])
+            projIm[i] = weight[i] * (im[i] * ref.gateRe[i] - re[i] * ref.gateIm[i])
         }
         // Coarse search over less than one carrier cycle: unique, so no unwrapping is ever needed
         val span = MAX_ABS_DTAU_CYCLES / centerFreqHz
@@ -378,7 +423,7 @@ class CrossSpectrumDelayTracker(
             val v = projRe[i] * cos(omega[i] * x) - projIm[i] * sin(omega[i] * x)
             signal += v
             slope += omega[i] * omega[i] * v
-            val g2 = gateRe[i] * gateRe[i] + gateIm[i] * gateIm[i]
+            val g2 = ref.gateRe[i] * ref.gateRe[i] + ref.gateIm[i] * ref.gateIm[i]
             val n = 0.5 * weight[i] * weight[i] * g2 * varC[i]
             noise += n
             slopeNoise += n * omega[i] * omega[i]
@@ -393,29 +438,56 @@ class CrossSpectrumDelayTracker(
         return x
     }
 
-    /** Fraction of energy not explained by the delayed full reference, after subtracting measured noise. */
-    private fun excessResidual(dTau: Double): Double {
-        var cross = 0.0
+    private fun toLagDomain(re: DoubleArray, im: DoubleArray, outRe: DoubleArray, outIm: DoubleArray) {
+        outRe.fill(0.0); outIm.fill(0.0)
+        for (i in 0 until bins) {
+            outRe[i] = re[i] * taper[i]
+            outIm[i] = im[i] * taper[i]
+        }
+        Radix2Fft.transform(outRe, outIm, inverse = true)
+    }
+
+    /**
+     * Share of the current early-echo energy (from the direct arrival to [EARLY_ECHO_SEC] later) that a reference
+     * does not explain, after subtracting measured noise. Later echoes come from the room; a person moving there
+     * changes them all the time without affecting the direct arrival. A temperature change is no disturbance: it
+     * scales every lag by the same factor. Call [toLagDomain] on the current frame first.
+     */
+    private fun earlyEchoChange(re: DoubleArray, im: DoubleArray, frames: Int, dTau: Double): Double {
+        toLagDomain(re, im, lagRe, lagIm)
+        val n = lagRe.size
+        val lagStep = 1.0 / (n * binHz)
+        val sign = if (directLagSec < 0.0) -1 else 1
+        val direct = abs(directLagSec)
+        val from = ((direct - GATE_HALF_WIDTH_CELLS / bandwidthHz) / lagStep).toInt()
+        val to = ((direct + EARLY_ECHO_SEC) / lagStep).toInt().coerceAtMost(n / 2 - 1)
+        var crossRe = 0.0
+        var crossIm = 0.0
         var refPow = 0.0
         var curPow = 0.0
-        var noisePow = 0.0
-        for (i in 0 until bins) {
-            val w = weight[i]
-            val c = cos(omega[i] * dTau)
-            val s = sin(omega[i] * dTau)
-            val x = curRe[i] * c - curIm[i] * s
-            val y = curIm[i] * c + curRe[i] * s
-            cross += w * (x * refRe[i] + y * refIm[i])
-            val r2 = refRe[i] * refRe[i] + refIm[i] * refIm[i]
-            refPow += w * max(r2 - varC[i] / refFrames, 0.0)
-            curPow += w * (x * x + y * y)
-            noisePow += w * varC[i]
+        for (j in from..to) {
+            val k = Math.floorMod(sign * j, n)
+            // The band starts at firstBin, so the carrier phase of each lag is still in the data: apply it at mid-band
+            val phase = TWO_PI * centerFreqHz * dTau * (j * lagStep) / direct
+            val c = cos(phase)
+            val s = sin(phase)
+            val x = lagRe[k] * c + lagIm[k] * s
+            val y = lagIm[k] * c - lagRe[k] * s
+            crossRe += curLagRe[k] * x + curLagIm[k] * y
+            crossIm += curLagIm[k] * x - curLagRe[k] * y
+            refPow += x * x + y * y
+            curPow += curLagRe[k] * curLagRe[k] + curLagIm[k] * curLagIm[k]
         }
+        var noisePow = 0.0
+        for (i in 0 until bins) noisePow += taper[i] * taper[i] * varC[i]
+        noisePow *= (to - from + 1).toDouble() / n / n
         val signalPow = curPow - noisePow
-        if (signalPow <= 0.0 || refPow <= 0.0) return 0.0
-        val coherence = (cross * cross) / (refPow * signalPow)
+        val refSignalPow = refPow - 2.0 * noisePow / frames
+        if (signalPow <= 0.0 || refSignalPow <= 0.0) return 0.0
+        val coherence = (crossRe * crossRe + crossIm * crossIm) / (refSignalPow * signalPow)
         // Uncertainty of the subtraction itself when noise dominates
-        val margin = 3.0 * noisePow / sqrt(bins.toDouble()) / signalPow
+        val cells = max(1.0, (to - from + 1) * lagStep * bandwidthHz)
+        val margin = 3.0 * noisePow / sqrt(cells) / signalPow
         return (1.0 - coherence - margin).coerceIn(0.0, 1.0)
     }
 
@@ -472,21 +544,61 @@ class CrossSpectrumDelayTracker(
         tauVar = (1.0 - k) * prior
     }
 
-    /** After a persistent, self-consistent new echo pattern, adopt it while keeping dTau continuous. */
+    /** Something came close: go back to the value from before it affected the fit. */
+    private fun startHold() {
+        held = true
+        settledFrames = 0
+        candFrames = 0
+        if (historyCount > 0) tau = history[max(0, historyCount - HISTORY_FRAMES) % HISTORY_FRAMES]
+    }
+
+    private fun endHold() {
+        held = false
+        settledFrames = 0
+        candFrames = 0
+        historyCount = 0
+        innovationEma = 0.0
+    }
+
+    /** The object left again: an earlier reference matches, and its offset has no error from the hold. */
+    private fun returnToEarlierReference(): Boolean {
+        val current = ref
+        for (r in references) {
+            if (r === current) continue
+            ref = r
+            val local = delayFromReference()
+            if (lastSnrDb >= MIN_TRACK_SNR_DB && earlyEchoChange(r.re, r.im, r.frames, local) < SETTLED_REL_POWER) {
+                disturbanceEma = SETTLED_REL_POWER // must still settle before it is used
+                candFrames = 0
+                return true
+            }
+        }
+        ref = current
+        return false
+    }
+
+    /** Adopt a new echo pattern once it has been steady for long enough, keeping dTau continuous. */
     private fun trackSceneChange(nominalPathM: Double, speedMps: Double) {
+        val steady = candFrames < REFERENCE_FRAMES ||
+            earlyEchoChange(candRe, candIm, candFrames, 0.0) < SETTLED_REL_POWER
+        if (!steady) candFrames = 0
         accumulate(candRe, candIm, candFrames, 0.0)
         candFrames++
-        if (candFrames < REREFERENCE_FRAMES) return
-        System.arraycopy(candRe, 0, refRe, 0, bins)
-        System.arraycopy(candIm, 0, refIm, 0, bins)
-        refFrames = candFrames
-        candFrames = 0
-        directLagSec = Double.NaN
-        buildGate(nominalPathM, speedMps)
-        tauOffset = tau
+        if (candFrames < ref.goodFrames.coerceIn(REREFERENCE_MIN_FRAMES, REREFERENCE_MAX_FRAMES)) return
         val sceneSigma = SCENE_CHANGE_SIGMA_K * tauPerKelvin(nominalPathM, speedMps)
-        sceneVar += sceneSigma * sceneSigma
+        val next = Reference(bins)
+        candRe.copyInto(next.re)
+        candIm.copyInto(next.im)
+        next.frames = min(candFrames, REFERENCE_MAX_FRAMES)
+        next.goodFrames = candFrames
+        next.tauOffset = tau
+        next.sceneVar = ref.sceneVar + sceneSigma * sceneSigma
+        if (references.size >= MAX_REFERENCES) references.removeAt(1) // keep the first one and the newest
+        references.add(next)
+        ref = next
+        buildGate(nominalPathM, speedMps)
         disturbanceEma = 0.0
+        endHold()
         referenceGen++
     }
 }

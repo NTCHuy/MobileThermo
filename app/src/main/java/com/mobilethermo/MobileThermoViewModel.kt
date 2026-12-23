@@ -621,8 +621,8 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                         acousticAbsoluteC = acAbsCandidate,
                         // The WIDE beat frequency resolves ~1 Hz of 80 Hz, i.e. a few kelvin; it is a coarse anchor
                         acousticAbsVarianceC2 = 4.0,
-                        // A constant echo is part of the reference and does not disturb deltaT; only a changing one
-                        // does. The WIDE beat-frequency echo gate still blocks absolute readings and calibration.
+                        // A constant echo is part of the reference and does not disturb deltaT. While something close
+                        // to the phone changes it, the tracker holds deltaT. The WIDE beat-frequency echo gate still blocks absolute readings and calibration.
                         multipathDetected = acoustic.sceneDisturbed && acoustic.isLocked,
                         hasHwHumidity = hasHwHumidity,
                         batteryCrossCheckAmbC = battCrossCheckAmbC,
@@ -1450,6 +1450,18 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             it.copy(isRecording = acousticEngine.isRecording(), recordingSec = 0, recordingReady = ready)
         }
         return ready
+    }
+
+    /** Replace the finished recording with a new one. */
+    fun startNewRecording() {
+        acousticEngine.startRecording()
+        _uiState.update {
+            it.copy(
+                isRecording = acousticEngine.isRecording(),
+                recordingSec = 0,
+                recordingReady = hasFinishedRecording()
+            )
+        }
     }
 
     private fun hasFinishedRecording(): Boolean =

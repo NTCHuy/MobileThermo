@@ -171,13 +171,15 @@ fun ThermoDashboardScreen(
     onApplyReferenceAnchor: (Double) -> Unit = {},
     onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
     onSyncCatalog: () -> Unit = {},
-    onRecord: () -> Unit = {}
+    onRecord: () -> Unit = {},
+    onNewRecording: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var pendingRefTemp by rememberSaveable { mutableStateOf<Double?>(null) }
     var showCalDialog by rememberSaveable { mutableStateOf(false) }
     var showDeviceDialog by rememberSaveable { mutableStateOf(false) }
+    var showRecordingDialog by rememberSaveable { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -323,7 +325,25 @@ fun ThermoDashboardScreen(
             isRecording = state.isRecording,
             recordingSec = state.recordingSec,
             recordingReady = state.recordingReady,
-            onRecord = onRecord
+            onRecord = {
+                if (state.recordingReady && !state.isRecording) showRecordingDialog = true else onRecord()
+            }
+        )
+    }
+
+    if (showRecordingDialog) {
+        RecordingDialog(
+            seconds = state.recordingSec,
+            canRecord = state.acousticEnabled,
+            onSend = {
+                showRecordingDialog = false
+                onRecord()
+            },
+            onNew = {
+                showRecordingDialog = false
+                onNewRecording()
+            },
+            onDismiss = { showRecordingDialog = false }
         )
     }
 
@@ -1094,13 +1114,7 @@ private fun MetricStrip2x2(state: ThermoUiState) {
                         "WIND" to ThermoColors.WarmingAmber
                     }
                 }
-                state.multipathDetected -> {
-                    if (state.snrDb.isFinite()) {
-                        String.format(Locale.US, "ECHO · %.0f dB", state.snrDb) to ThermoColors.WarmingAmber
-                    } else {
-                        "ECHO" to ThermoColors.WarmingAmber
-                    }
-                }
+                state.multipathDetected -> "ECHO · HOLD" to ThermoColors.WarmingAmber
                 state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC &&
                     state.beatFreqHz.isFinite() -> {
                     val text = if (state.snrDb.isFinite()) {
@@ -1218,12 +1232,12 @@ private fun BottomControlBar(
         ActionButton(
             label = when {
                 isRecording -> "STOP $recordingSec"
-                recordingReady -> "SEND"
+                recordingReady -> "REC ✓"
                 else -> "REC"
             },
             contentDesc = when {
                 isRecording -> "Stop recording, $recordingSec seconds recorded"
-                recordingReady -> "Send the recording"
+                recordingReady -> "Send the finished recording or start a new one"
                 else -> "Record 14 to 21 kilohertz sound only, without speech"
             },
             accent = when {
@@ -1242,6 +1256,60 @@ private fun BottomControlBar(
             onClick = onExportCsv,
             modifier = Modifier.weight(0.8f)
         )
+    }
+}
+
+@Composable
+private fun RecordingDialog(
+    seconds: Int,
+    canRecord: Boolean,
+    onSend: () -> Unit,
+    onNew: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThermoColors.Surface)
+                .border(1.dp, ThermoColors.Border, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "RECORDING",
+                    style = ThermoTypography.BrandTitle,
+                    color = ThermoColors.TextPrimary
+                )
+                Text(
+                    text = "$seconds S · 14-21 KHZ ONLY · NO SPEECH",
+                    style = ThermoTypography.Pill,
+                    color = ThermoColors.TextSecondary
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ActionButton(
+                    label = "SEND",
+                    contentDesc = "Send the recording",
+                    accent = ThermoColors.ActiveEmerald,
+                    onClick = onSend,
+                    modifier = Modifier.weight(1f)
+                )
+                ActionButton(
+                    label = "NEW REC",
+                    contentDesc = "Discard this recording and start a new one",
+                    accent = null,
+                    enabled = canRecord,
+                    onClick = onNew,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
     }
 }
 

@@ -64,7 +64,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                    }
+                    },
+                    onNewRecording = viewModel::startNewRecording
                 )
             }
         }

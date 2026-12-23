@@ -344,7 +344,7 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     fun isRecording(): Boolean = recordRequested.get() || recorder?.isFinished == false
 
-    /** The current or last recording. It is kept until the next one starts or acoustics is switched on again. */
+    /** The current or last recording. It is kept until the next one starts. */
     fun currentRecording(): UltrasonicRecorder? = recorder
 
     fun notifyStatus(status: Status) {
@@ -525,7 +525,6 @@ class AcousticInterferometerEngine(private val context: Context) {
                 deviceCallbackRegistered = true
             }
 
-            recorder = null
             running.set(true)
             sweepRequested.set(!chosenStereoRx && sweepFirst)
             _reading.value = AcousticReading(
