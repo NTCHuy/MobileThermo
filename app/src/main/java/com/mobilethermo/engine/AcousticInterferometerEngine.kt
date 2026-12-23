@@ -38,15 +38,17 @@ import kotlin.math.sin
  * Production Android Hybrid Acoustic Thermometer Engine (FMCW Chirp + CW Fallback).
  *
  * Dual-mic stereo mode (default when CHANNEL_IN_STEREO is verified at runtime):
- * - SILENT (default): Near-ultrasonic 17.0-21.0 kHz FMCW chirp (inaudible to most adults at
- *   low SPL; children and pets may still hear high frequencies). Relative carrier-phase deltaT only.
+ * - HIGH (default): 14.0-21.0 kHz FMCW chirp. Faintly audible; steadiest relative deltaT because phone
+ *   speakers lose most of their output above ~17 kHz.
+ * - SILENT: Near-ultrasonic 17.0-21.0 kHz FMCW chirp (inaudible to most adults at low SPL; children
+ *   and pets may still hear high frequencies). Relative deltaT only.
  * - WIDE (opt-in): Phase-whitened 1.0-21.0 kHz soft white-noise FMCW chirp with 1.7 cm multipath
  *   resolution, regularized reciprocal channel equalization, impulsive burst clamping, brother-peak
  *   MAP multipath selection, split-half multipath gating, and direct Cramer (1993) absolute T_amb
  *   once d_STMDD is calibrated.
  *
  * Single-mic fallback (mono-only or mono-duplicated stereo HALs):
- * - Automatically falls back to the near-ultrasonic 17.0-20.5 kHz coherent CW I/Q lock-in engine.
+ * - Automatically falls back to a coherent CW I/Q lock-in tone, 14.0-20.5 kHz (17.0 kHz and up in SILENT).
  *
  * Safety & compatibility:
  * - Auto-mutes when wired/USB/Bluetooth headphones or hearing aids are connected.
@@ -83,13 +85,17 @@ class AcousticInterferometerEngine(private val context: Context) {
         val pathLengthM: Double = DEFAULT_PATH_LENGTH_M,
         val zeroGen: Int = 0,
         val captureMode: CaptureMode = CaptureMode.NONE,
-        val chirpBand: ChirpBand = ChirpBand.SILENT,
+        val chirpBand: ChirpBand = ChirpBand.HIGH,
         val beatFreqHz: Double = Double.NaN,
         val absoluteTempC: Double = Double.NaN,
         val hasCalibratedDistance: Boolean = false,
         val windDetected: Boolean = false,
         val multipathDetected: Boolean = false,
-        val multipathScoreHz: Double = 0.0
+        val multipathScoreHz: Double = 0.0,
+        /** 1-sigma random error of [deltaTC] from the dual-mic delay tracker; NaN in mono CW mode. */
+        val deltaTSigmaC: Double = Double.NaN,
+        /** Echo pattern around the phone is changing, so [deltaTC] is less trustworthy right now. */
+        val sceneDisturbed: Boolean = false
     )
 
     companion object {
@@ -103,7 +109,10 @@ class AcousticInterferometerEngine(private val context: Context) {
         private const val MIN_TX_AMPLITUDE = 0.025
         private const val MAX_TX_AMPLITUDE = 0.14
         private const val TWO_PI = 2.0 * PI
+        private const val SILENT_MIN_CARRIER_HZ = 17_000.0
+        private const val AUDIBLE_TX_GAIN = 2.0 // HIGH band is audible by choice: trade 6 dB of loudness for SNR
         private val SWEEP_FREQS_HZ = doubleArrayOf(
+            14_000.0, 14_500.0, 15_000.0, 15_500.0, 16_000.0, 16_500.0,
             17_000.0, 17_500.0, 18_000.0, 18_500.0, 19_000.0, 19_500.0, 20_000.0, 20_500.0
         )
 
@@ -158,13 +167,14 @@ class AcousticInterferometerEngine(private val context: Context) {
     @Volatile private var pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
     @Volatile private var pathLengthM: Double = DEFAULT_PATH_LENGTH_M
     @Volatile private var calibratedPathLengthM: Double = Double.NaN
+    @Volatile private var echoFingerprint: FmcwChirpProcessor.EchoFingerprint? = null
     @Volatile private var stereoLeftOnly: Boolean = true
     @Volatile private var activeCaptureMode: CaptureMode = CaptureMode.NONE
-    @Volatile private var activeChirpBand: ChirpBand = ChirpBand.SILENT
+    @Volatile private var activeChirpBand: ChirpBand = ChirpBand.HIGH
     @Volatile private var txModeFmcw: Boolean = false
 
     @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 19_000.0)
-    @Volatile private var fmcwProcessor = FmcwChirpProcessor(sampleRateHz = 48_000, band = ChirpBand.SILENT)
+    @Volatile private var fmcwProcessor = FmcwChirpProcessor(sampleRateHz = 48_000, band = ChirpBand.HIGH)
     private val lifecycleLock = ReentrantLock()
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "MT-AudioLifecycle").apply { isDaemon = true }
@@ -179,6 +189,9 @@ class AcousticInterferometerEngine(private val context: Context) {
     private var txThread: Thread? = null
     private var rxThread: Thread? = null
     private var deviceCallbackRegistered = false
+
+    private val recordRequested = AtomicBoolean(false)
+    @Volatile private var recorder: UltrasonicRecorder? = null
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
@@ -217,7 +230,11 @@ class AcousticInterferometerEngine(private val context: Context) {
         stereoLeftOnly = hasDualSpeakers
     }
 
-    fun updateCalibratedPathLength(newCalibratedPathM: Double?) {
+    fun updateCalibratedPathLength(
+        newCalibratedPathM: Double?,
+        fingerprint: FmcwChirpProcessor.EchoFingerprint? = null
+    ) {
+        echoFingerprint = fingerprint
         calibratedPathLengthM = if (newCalibratedPathM != null && newCalibratedPathM.isFinite()) {
             newCalibratedPathM.coerceIn(0.02, 0.24)
         } else {
@@ -233,6 +250,8 @@ class AcousticInterferometerEngine(private val context: Context) {
             fmcwReinitRequested.set(true)
         }
     }
+
+    fun currentEchoFingerprint(): FmcwChirpProcessor.EchoFingerprint? = fmcwProcessor.currentEchoFingerprint()
 
     fun calibratePathLengthFromBeat(meanBeatFreqHz: Double, knownRefTempC: Double): Double {
         if (activeChirpBand != ChirpBand.WIDE) return Double.NaN
@@ -310,6 +329,23 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     fun isRunning(): Boolean = running.get()
+
+    /** Start keeping the 14-21 kHz part of the microphone signal in memory (see [UltrasonicRecorder]). */
+    fun startRecording() {
+        if (!running.get()) return
+        recorder = null
+        recordRequested.set(true)
+    }
+
+    fun stopRecording() {
+        recordRequested.set(false)
+        recorder?.finish()
+    }
+
+    fun isRecording(): Boolean = recordRequested.get() || recorder?.isFinished == false
+
+    /** The current or last recording. It is kept until the next one starts. */
+    fun currentRecording(): UltrasonicRecorder? = recorder
 
     fun notifyStatus(status: Status) {
         _reading.value = AcousticReading(status = status, chirpBand = activeChirpBand)
@@ -552,6 +588,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     private fun stopLocked(finalStatus: Status, fromWorker: Boolean) {
         val wasRunning = running.getAndSet(false)
         if (fromWorker && !wasRunning) return
+        stopRecording()
 
         if (deviceCallbackRegistered) {
             runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
@@ -707,6 +744,8 @@ class AcousticInterferometerEngine(private val context: Context) {
         val monoFallbackBuf = ShortArray(blockSamples)
         var settleBlocks = if (isStereoStream) 12 else 0 // ~1.0 s settle for FMCW EQ & spectral EMA warm-up
         var consecutiveDupStereoBlocks = 0
+        var zeroRefGen = -1
+        var zeroRefTempC = refTempC
         var consecutiveZeroReads = 0
         var lastUnderrunCount = runCatching { audioTrack?.underrunCount ?: 0 }.getOrDefault(0)
 
@@ -765,6 +804,10 @@ class AcousticInterferometerEngine(private val context: Context) {
                     ReadAction.OK -> consecutiveZeroReads = 0
                 }
                 if (!running.get()) return
+                if (recordRequested.compareAndSet(true, false)) {
+                    recorder = UltrasonicRecorder(sampleRateHz, channels = if (isStereoStream) 2 else 1)
+                }
+                recorder?.push(rawBuf, readCount)
 
                 val effPathM = effectivePathLengthM()
                 val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)
@@ -773,10 +816,8 @@ class AcousticInterferometerEngine(private val context: Context) {
                     lastUnderrunCount = curUnderruns
                 }
                 if (isStereoStream && txModeFmcw && activeCaptureMode == CaptureMode.DUAL_MIC) {
+                    // Underruns need no handling here: both mics share one clock, so a TX slip cannot shift their delay
                     val proc = fmcwProcessor
-                    if (hadUnderrun) {
-                        proc.markExternalGlitch()
-                    }
                     val res = proc.pushStereoPcm16(
                         interleavedPcm = rawBuf,
                         sampleCount = readCount,
@@ -784,7 +825,8 @@ class AcousticInterferometerEngine(private val context: Context) {
                         calibratedPathLengthM = calibratedPathLengthM,
                         refTempC = refTempC,
                         rhFraction = rhFraction,
-                        pressurePa = pressurePa
+                        pressurePa = pressurePa,
+                        echoFingerprint = echoFingerprint
                     )
                     if (!running.get()) return
 
@@ -827,11 +869,23 @@ class AcousticInterferometerEngine(private val context: Context) {
                         continue
                     }
 
+                    // deltaT is relative to the air at the zero, so invert around that temperature
+                    if (res.zeroGen != zeroRefGen) {
+                        zeroRefGen = res.zeroGen
+                        zeroRefTempC = refTempC
+                    }
                     val deltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
                         deltaPhiRad = res.deltaPhaseFromZeroRad,
                         pathLengthM = effPathM,
                         freqHz = proc.band.centerFreqHz,
-                        refTempC = refTempC,
+                        refTempC = zeroRefTempC,
+                        rhFraction = rhFraction,
+                        pressurePa = pressurePa
+                    )
+                    val sensitivityRadPerK = CramerAcoustics.phaseSensitivityRadPerK(
+                        pathLengthM = effPathM,
+                        freqHz = proc.band.centerFreqHz,
+                        refTempC = zeroRefTempC,
                         rhFraction = rhFraction,
                         pressurePa = pressurePa
                     )
@@ -853,7 +907,9 @@ class AcousticInterferometerEngine(private val context: Context) {
                         hasCalibratedDistance = calibratedPathLengthM.isFinite(),
                         windDetected = res.windDetected,
                         multipathDetected = res.multipathDetected,
-                        multipathScoreHz = res.multipathScoreHz
+                        multipathScoreHz = res.multipathScoreHz,
+                        deltaTSigmaC = if (sensitivityRadPerK > 0.0) res.deltaPhaseSigmaRad / sensitivityRadPerK else Double.NaN,
+                        sceneDisturbed = res.sceneDisturbed
                     )
                     continue
                 }
@@ -956,10 +1012,13 @@ class AcousticInterferometerEngine(private val context: Context) {
             return -1
         }
 
-        activeFreqHz = SWEEP_FREQS_HZ[0]
+        // SILENT keeps its promise in the single-mic fallback too; other bands may use the stronger 14-17 kHz range
+        val minCarrierHz = if (activeChirpBand == ChirpBand.SILENT) SILENT_MIN_CARRIER_HZ else 0.0
+        val sweepFreqs = SWEEP_FREQS_HZ.filter { it >= minCarrierHz }
+        activeFreqHz = sweepFreqs[0]
         if (readChecked() < 0 || readChecked() < 0) return
 
-        for (f in SWEEP_FREQS_HZ) {
+        for (f in sweepFreqs) {
             if (!running.get()) return
             activeFreqHz = f
             _reading.value = AcousticReading(
@@ -1010,7 +1069,8 @@ class AcousticInterferometerEngine(private val context: Context) {
         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val volFrac = (curVol.toDouble() / maxVol.toDouble()).coerceIn(0.05, 1.0)
-        return (TARGET_EFFECTIVE_SPL_AMP / volFrac).coerceIn(MIN_TX_AMPLITUDE, MAX_TX_AMPLITUDE)
+        val amp = (TARGET_EFFECTIVE_SPL_AMP / volFrac).coerceIn(MIN_TX_AMPLITUDE, MAX_TX_AMPLITUDE)
+        return if (activeChirpBand == ChirpBand.HIGH) amp * AUDIBLE_TX_GAIN else amp
     }
 
     private fun buildCaptureCandidates(): List<Pair<Int, Int>> {

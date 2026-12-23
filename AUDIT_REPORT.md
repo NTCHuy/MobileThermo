@@ -1,4 +1,12 @@
-# MobileThermo v1.0.6 / v1.0.5 / v1.0.4 — Audit Remediation & Verification Report
+# MobileThermo v1.0.7 / v1.0.6 / v1.0.5 / v1.0.4 — Audit Remediation & Verification Report
+
+## v1.0.7: First Phone Recordings
+Two short recordings on a Redmi Note 13, no reference thermometer. They showed faults that the simulations had missed:
+- **Outdated first battery reading:** Android first returned 35.8 °C, then 26.3 °C half a second later. The estimate had already started from the old value. Android 15 can store two battery broadcasts and delivers both at registration, so the first can be hours old. The newest one now always wins, everything derived from an outdated one is discarded, and the starting guess no longer uses the power at launch. That power says nothing about the past load: in a second recording, 2.9 W at launch put `T amb` at 11.6 °C while a phone rested for 45 minutes read 21.6 °C. A fixed 0.5 W is assumed instead, with an uncertainty that covers both rest and heavy use.
+- **Early `BATT LOCKED`:** this phone updates its battery temperature about every 64 s, so the wait between two updates looked steady. The lock now needs at least 3 real updates over 110 s.
+- **Slow correction of a wrong starting level:** with acoustics on, fusion trusted the battery model 6x less, and the correction appeared as a falling ΔT. It now follows the model at full trust and moves the ΔT baseline along.
+- **ΔT swings with a face close to the phone:** the tracker compared all room echoes, so it reported `ECHO` 79% of the time with nobody close, and after 5 s it adopted the face as its new reference. Each switch was followed by a swing of 2.5–2.8 K. It now compares only echoes with up to 40 cm of extra path, holds ΔT while they differ, and returns to the original reference afterwards. Replaying a 60 s recording with two approaches through the whole pipeline, ΔT spans 0.8 K instead of 3.8 K and `ECHO` appears only during the approaches. The threshold was chosen on this same recording. A later manual test by the maintainer worked as intended; another phone model still has to confirm it.
+- **Not measurable:** a breath at close range. The face changed the direct sound by 65–83%; air warmer by 3 °C would change it by about 25%. The two arrive too close together to separate with 7 kHz of bandwidth.
 
 ## v1.0.6 Accuracy Pass
 - **Chassis-leak beat bias:** the leak "brother" tone (~23 Hz above the air-path tone) pulled the `WIDE` beat by about 1 Hz, which 1-point calibration cannot cancel. The two tones are now fitted jointly. In a synthetic leak simulation, echo-free usable cases rose from 8/20 to 20/20 (within 1 °C).
@@ -46,7 +54,7 @@
 
 ## Final v1.0.5 Verification Results
 - **Repository Consistency (`python3 scripts/verify_repo_consistency.py`):** **PASSED** (`4,947` profiles, `86` brands, `146` mappings [`133` prefixes + `13` codenames], `SHA256SUMS.txt` OK, doc/TeX counts aligned to `69` tests).
-- **Unit & Robolectric Test Suite (`71` `@Test` methods across 11 files):**
+- **Unit & Robolectric Test Suite (`93` `@Test` methods across 13 files):**
   - `AcousticPhysicsTest`: 17 (Cramer speed/humidity, NaN out-of-range guards, mono CW lock-in, `±π` unwrap, 10.08M-sample wrapped-phase precision, sustained-shift re-anchor, unlocked-frame underrun flag preservation)
   - `FmcwChirpProcessorTest`: 15 (Radix-2 FFT, Bluestein CZT path, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, unlocked-frame underrun flag preservation, wind detection)
   - `SensorFusionTest`: 13 (fast transient bounds, relock continuity, railed-value/conflict/multipath cross-checks, confidence caps, `zeroDeltaT()`, disabled-battery non-conflict)
@@ -58,7 +66,7 @@
   - `MotionGateEngineTest`: 2 (fail-closed on `start()` and on `stop()`)
   - `PhoneCatalogRepositoryTest`: 2 (strict HTTPS & GitHub redirect allowlist validation)
   - `ThermalRcEngineTest`: 2 (`CURRENT_AVERAGE` µA latch disambiguation & `resetEstimator()` fail-closed check)
-  - *Note:* All 71 `@Test` methods across 11 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
+  - *Note:* All 93 `@Test` methods across 13 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
 - **Android Lint (`./gradlew lintDebug lintVitalRelease`, `abortOnError = true`):** Baseline **PASSED (0 errors)**; re-run in CI on push/PR.
 - **APK Builds (`assembleDebug` & R8-minified `assembleRelease`):**
   - Historical v1.0.4 baseline `app/build/outputs/apk/debug/app-debug.apk`: `9.4 MB` (`com.mobilethermo.app.debug`, `versionCode 5`, `versionName 1.0.4-debug`, `targetSdk 35`)

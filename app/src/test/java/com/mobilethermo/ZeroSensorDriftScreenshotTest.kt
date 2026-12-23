@@ -137,12 +137,14 @@ class ZeroSensorDriftScreenshotTest {
         assertTrue("Expected stable deltaTC near 0 on static battery, got ${state.deltaTC}", state.deltaTC.isFinite() && abs(state.deltaTC) < 0.25)
         assertFalse("Motion gate must fail closed with no IMU", state.isStationary)
 
-        // Verify SILENT <-> WIDE chirp band toggle works cleanly
-        assertEquals(com.mobilethermo.physics.ChirpBand.SILENT, state.chirpBand)
+        // Verify the HIGH -> SILENT -> WIDE -> HIGH chirp band toggle works cleanly
+        assertEquals(com.mobilethermo.physics.ChirpBand.HIGH, state.chirpBand)
+        vm.toggleChirpBand()
+        assertEquals(com.mobilethermo.physics.ChirpBand.SILENT, vm.uiState.value.chirpBand)
         vm.toggleChirpBand()
         assertEquals(com.mobilethermo.physics.ChirpBand.WIDE, vm.uiState.value.chirpBand)
         vm.toggleChirpBand()
-        assertEquals(com.mobilethermo.physics.ChirpBand.SILENT, vm.uiState.value.chirpBand)
+        assertEquals(com.mobilethermo.physics.ChirpBand.HIGH, vm.uiState.value.chirpBand)
     }
 
     @Test

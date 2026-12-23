@@ -414,4 +414,131 @@ class SensorFusionTest {
         assertEquals(22.0, out.ambientEstimateC, 0.2)
         assertTrue("Confidence should not be conflict-capped when BATT is OFF, got ${out.confidence0to100}", out.confidence0to100 > 60)
     }
+
+    /**
+     * Phone in a room that warms by [stepK] over one minute. The battery follows the real thermal physics with a
+     * 25% R_th error; the acoustic channel is drift-free. Returns the displayed deltaT at the end.
+     */
+    private fun warmRoom(stepK: Double, minutesAfter: Int, blindFromSec: Double = -1.0, blindToSec: Double = -1.0): Double {
+        val dt = 0.5
+        val power = 1.2
+        val rc = ThermalRcKalmanEstimator(nominalRthKPerW = 4.2, nominalTauSec = 900.0)
+        val filter = SensorFusionFilter()
+        var battery = 22.0 + 5.25 * power
+        var last = Double.NaN
+        var lastUsable = false
+        var pendingStep = 0.0
+        var out: SensorFusionFilter.FusionOutput? = null
+        val ticks = ((600.0 + 60.0 + minutesAfter * 60.0) / dt).toInt()
+        for (i in 0 until ticks) {
+            val t = i * dt
+            val truth = stepK * ((t - 600.0) / 60.0).coerceIn(0.0, 1.0)
+            battery += dt / 900.0 * (22.0 + truth + 5.25 * power - battery)
+            val usable = !(t >= blindFromSec && t < blindToSec)
+            val step = if (usable) (if (last.isFinite()) truth - last else 0.0) else Double.NaN
+            val amb = rc.update(
+                tbMeasC = Math.round(battery * 10.0) / 10.0, pSelfW = power, dtSec = dt, isCharging = false,
+                motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                knownAmbientStepC = pendingStep, ambientTracked = usable
+            )
+            pendingStep = if (step.isFinite()) step else 0.0
+            out = filter.update(
+                dtSec = dt, rcAmbientC = amb, rcVarianceC2 = rc.varianceAmbC2,
+                acousticDeltaStepC = step, acousticSnrDb = 30.0, acousticGateOpen = usable,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 1.0, isDualMicDifferential = true,
+                acousticSigmaC = 0.1, acousticStepSpansGap = usable && !lastUsable && last.isFinite()
+            )
+            if (usable) last = truth
+            lastUsable = usable
+            if (t == 595.0) filter.zeroDeltaT()
+        }
+        return out!!.deltaTC
+    }
+
+    @Test
+    fun fusion_batteryDoesNotEraseRealTemperatureChange() {
+        // v1.0.6 read 0.92 K five minutes after a real +5 K change
+        for (minutes in listOf(0, 1, 5, 30)) {
+            assertEquals("+5 K after $minutes min", 5.0, warmRoom(5.0, minutes), 0.6)
+        }
+        assertEquals("-7 K after 10 min", -7.0, warmRoom(-7.0, 10), 0.8)
+    }
+
+    @Test
+    fun fusion_changeWhileGateIsClosedIsRecovered() {
+        assertEquals(5.0, warmRoom(5.0, 5, blindFromSec = 595.0, blindToSec = 680.0), 0.6)
+    }
+
+    @Test
+    fun fusion_driftFreeAcousticStaysActiveInWindWithWiderUncertainty() {
+        fun run(wind: Boolean): SensorFusionFilter.FusionOutput {
+            val filter = SensorFusionFilter()
+            var out: SensorFusionFilter.FusionOutput? = null
+            repeat(6) {
+                out = filter.update(
+                    dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+                    acousticDeltaStepC = 0.2, acousticSnrDb = 30.0, acousticGateOpen = true,
+                    hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                    minutesSinceCal = 0.1, isDualMicDifferential = true, windDetected = wind, acousticSigmaC = 0.1
+                )
+            }
+            return out!!
+        }
+        val calm = run(wind = false)
+        val windy = run(wind = true)
+        assertTrue(windy.acousticActive)
+        assertEquals(calm.deltaTC, windy.deltaTC, 1e-9)
+        assertTrue(windy.uncertainty95C > calm.uncertainty95C + 0.5)
+    }
+
+    @Test
+    fun fusion_correctingWrongStartingTemperatureIsNotShownAsChange() {
+        // Room at 21 C, still air, but the battery model starts at 25 C and needs minutes to find the level
+        for (acoustics in listOf(true, false)) {
+            val filter = SensorFusionFilter()
+            var rc = 25.0
+            var out: SensorFusionFilter.FusionOutput? = null
+            var minutes = 0.0
+            repeat(600) { i ->
+                rc += 0.5 / 80.0 * (21.0 - rc)
+                val rcVar = 0.56 + 5.7 * kotlin.math.exp(-i * 0.5 / 80.0)
+                minutes += 0.5 / 60.0
+                out = filter.update(
+                    dtSec = 0.5, rcAmbientC = rc, rcVarianceC2 = rcVar,
+                    acousticDeltaStepC = if (acoustics) 0.0 else Double.NaN, acousticSnrDb = 40.0, acousticGateOpen = acoustics,
+                    hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                    minutesSinceCal = minutes, isDualMicDifferential = true,
+                    acousticSigmaC = if (acoustics) 0.08 else Double.NaN
+                )
+                assertTrue("U95 must cover the wrong level at $i", out!!.uncertainty95C > abs(out!!.ambientEstimateC - 21.0))
+            }
+            assertEquals("level found", 21.0, out!!.ambientEstimateC, 0.6)
+            assertTrue("still air shown as ${out!!.deltaTC} (acoustics=$acoustics)", abs(out!!.deltaTC) < if (acoustics) 0.25 else 1.5)
+        }
+    }
+
+    @Test
+    fun fusion_batteryOnlyModeStillShowsRealRoomChange() {
+        val rc = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
+        val filter = SensorFusionFilter()
+        val zeroTick = 30 * 120
+        var battery = 22.0 + 4.6 * 0.7
+        var reported = battery
+        var deltaC = Double.NaN
+        for (i in 0..zeroTick + 50 * 120) {
+            val room = if (i > zeroTick) 27.0 else 22.0
+            battery += 0.5 / 920.0 * (room + 4.6 * 0.7 - battery)
+            if (i % 120 == 0) reported = Math.round(battery * 10.0) / 10.0
+            val amb = rc.update(reported, 0.7, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT)
+            if (i == zeroTick) filter.zeroDeltaT()
+            deltaC = filter.update(
+                dtSec = 0.5, rcAmbientC = amb, rcVarianceC2 = rc.varianceAmbC2,
+                acousticDeltaStepC = Double.NaN, acousticSnrDb = 0.0, acousticGateOpen = false,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 1.0
+            ).deltaTC
+        }
+        assertTrue("+5 K in the room read as $deltaC after 50 min", deltaC > 3.4 && deltaC < 5.5)
+    }
 }

@@ -1,6 +1,5 @@
 package com.mobilethermo.physics
 
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
@@ -17,6 +16,8 @@ import kotlin.math.sqrt
 
 /**
  * Acoustic chirp operating mode for dual-mic FMCW sensing.
+ * - [HIGH]: 14.0-21.0 kHz linear chirp. Audible as a faint hiss to many people, but most phone speakers
+ *   are far stronger at 14-17 kHz than above it, so it has the best relative deltaT stability of the three.
  * - [SILENT]: Near-ultrasonic 17.0-21.0 kHz linear chirp (inaudible to most adults at low SPL,
  *   though children and pets may still hear high frequencies; isolates direct air-borne path for
  *   relative carrier-phase deltaT tracking only, since 4 kHz bandwidth cannot resolve close multipath
@@ -30,11 +31,15 @@ enum class ChirpBand(
     val fMaxHz: Double,
     val phaseWhitened: Boolean
 ) {
+    HIGH(fMinHz = 14_000.0, fMaxHz = 21_000.0, phaseWhitened = false),
     SILENT(fMinHz = 17_000.0, fMaxHz = 21_000.0, phaseWhitened = false),
     WIDE(fMinHz = 1_000.0, fMaxHz = 21_000.0, phaseWhitened = true);
 
     val bandwidthHz: Double get() = fMaxHz - fMinHz
     val centerFreqHz: Double get() = 0.5 * (fMinHz + fMaxHz)
+
+    /** Next band in the UI toggle order. */
+    fun next(): ChirpBand = entries[(ordinal + 1) % entries.size]
 }
 
 /**
@@ -137,6 +142,13 @@ class FmcwChirpProcessor(
     }
 
     val durationSec: Double = frameSamples.toDouble() / sampleRateHz
+
+    /**
+     * What the WIDE echo gate reads on this phone when nothing is wrong. Microphone resonances and chassis leak
+     * alone split the chirp halves by several Hz, so only a departure from this counts as an echo.
+     */
+    data class EchoFingerprint(val splitHz: Double, val residual: Double)
+
     data class FmcwFrameResult(
         val beatFreqHz: Double,
         val smoothedBeatFreqHz: Double,
@@ -150,7 +162,11 @@ class FmcwChirpProcessor(
         val zeroGen: Int,
         val absoluteTempC: Double = Double.NaN,
         val multipathDetected: Boolean = false,
-        val multipathScoreHz: Double = 0.0
+        val multipathScoreHz: Double = 0.0,
+        /** 1-sigma random error of [deltaPhaseFromZeroRad]; NaN while not locked. */
+        val deltaPhaseSigmaRad: Double = Double.NaN,
+        /** Echo pattern changed since the reference (someone moving close by, phone relocated). */
+        val sceneDisturbed: Boolean = false
     )
 
     companion object {
@@ -162,10 +178,6 @@ class FmcwChirpProcessor(
         private const val EQ_REG_DELTA = 0.15
         private const val POWER_SPEC_EMA_ALPHA = 0.25
         private const val BEAT_FREQ_EMA_ALPHA = 0.22
-        private const val MAX_PHASE_STEP_RAD = 0.65
-        private const val MAX_PEAK_AMP_REL_JUMP = 0.40
-        private const val PEAK_AMP_EMA_ALPHA = 0.15
-        private const val PERSISTENT_GLITCH_REANCHOR_FRAMES = 5
         // Conservative WIDE cross-channel multipath thresholds: a close +3 cm far echo (+20.5 Hz)
         // and a strong near-mic chassis leak "brother" (+21.8 Hz for 3.2 cm spacing) overlap in
         // s_L * conj(s_R), so flagging both prevents biased uncalibrated absoluteTempC estimates.
@@ -173,7 +185,10 @@ class FmcwChirpProcessor(
         private const val WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65
         private const val WIDE_MULTIPATH_MAINLOBE_RES = 0.105
         private const val WIDE_MULTIPATH_TWO_TONE_RES = 0.06
-        private const val MULTIPATH_EMA_ALPHA = 0.30
+        private const val MULTIPATH_EMA_ALPHA = 0.10
+        // Peak of 10 complex-Gaussian residual probes relative to one bin's noise power (ln 10 + 0.58)
+        private const val RESIDUAL_NOISE_PEAK_POWER = 2.9
+        private val FLAT_MICROPHONES = EchoFingerprint(splitHz = 0.0, residual = 0.0)
         private const val NOISE_PROBE_COUNT = 16
         private const val EQ_SMOOTH_HALF_BINS = 16
     }
@@ -224,7 +239,11 @@ class FmcwChirpProcessor(
     // Plus brother-peak headroom up to ~215 Hz (WIDE) or ~52 Hz (SILENT 17-21 kHz)
     private val zoomStepHz: Double = if (band == ChirpBand.WIDE) 0.50 else 0.25
     private val zoomMinHz: Double = if (band == ChirpBand.WIDE) 16.0 else 4.0
-    private val zoomMaxHz: Double = if (band == ChirpBand.WIDE) 215.0 else 52.0
+    private val zoomMaxHz: Double = when (band) {
+        ChirpBand.WIDE -> 215.0
+        ChirpBand.HIGH -> 78.0
+        ChirpBand.SILENT -> 52.0
+    }
     private val zoomCount: Int = (((zoomMaxHz - zoomMinHz) / zoomStepHz).toInt() + 1).coerceAtLeast(32)
     private val avgPosPower = DoubleArray(zoomCount)
     private val avgNegPower = DoubleArray(zoomCount)
@@ -262,19 +281,17 @@ class FmcwChirpProcessor(
     private var lastRightIsFar = false
     private var smoothedBeatHz = Double.NaN
     private var multipathDivEmaHz = 0.0
+    private var multipathSplitEmaHz = 0.0
+    @Volatile private var calibratedFingerprint: EchoFingerprint? = null
     private var multipathDivInit = false
     private var mainlobeResEma = 0.0
     private var mainlobeResInit = false
-    private var peakAmpEma = 0.0
-    private var peakAmpEmaInit = false
-    private var consecutiveGlitchFrames = 0
-    private var hasLastPhase = false
-    private var lastWrappedPhase = 0.0
-    private var unwrappedPhase = 0.0
+    private val delayTracker = CrossSpectrumDelayTracker(sampleRateHz, frameSamples, band.fMinHz, band.fMaxHz)
+    private var lastDelay: CrossSpectrumDelayTracker.Estimate? = null
+    private var trackedPhaseRad = 0.0
     private var zeroBaselinePhase = Double.NaN
     private val pendingZeroGen = AtomicInteger(0)
     private var appliedZeroGen = 0
-    private val externalGlitchFlag = AtomicBoolean(false)
 
     // Pre-allocated sliding 2*N stereo ring buffer for contiguous chirp extraction
     private val ringL = DoubleArray(frameSamples * 2)
@@ -423,11 +440,6 @@ class FmcwChirpProcessor(
     fun zeroBaseline(targetGen: Int): Int =
         pendingZeroGen.updateAndGet { prev -> maxOf(prev + 1, targetGen) }
 
-    /** Flag an external audio discontinuity (e.g., AudioTrack underrun) to re-anchor phase cleanly. */
-    fun markExternalGlitch() {
-        externalGlitchFlag.set(true)
-    }
-
     fun reset() {
         channelMagInit = false
         channelMagEma.fill(0.0)
@@ -441,18 +453,15 @@ class FmcwChirpProcessor(
         lastRightIsFar = false
         smoothedBeatHz = Double.NaN
         multipathDivEmaHz = 0.0
+        multipathSplitEmaHz = 0.0
         multipathDivInit = false
         mainlobeResEma = 0.0
         mainlobeResInit = false
-        peakAmpEma = 0.0
-        peakAmpEmaInit = false
-        consecutiveGlitchFrames = 0
-        hasLastPhase = false
-        lastWrappedPhase = 0.0
-        unwrappedPhase = 0.0
+        delayTracker.reset()
+        lastDelay = null
+        trackedPhaseRad = 0.0
         zeroBaselinePhase = Double.NaN
         appliedZeroGen = pendingZeroGen.get()
-        externalGlitchFlag.set(false)
         ringPrimed = false
     }
 
@@ -467,7 +476,8 @@ class FmcwChirpProcessor(
         calibratedPathLengthM: Double = Double.NaN,
         refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C,
         rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION,
-        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
+        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA,
+        echoFingerprint: EchoFingerprint? = null
     ): FmcwFrameResult {
         val frames = (sampleCount.coerceAtMost(interleavedPcm.size)) / 2
         if (frames < frameSamples) {
@@ -500,7 +510,8 @@ class FmcwChirpProcessor(
             calibratedPathLengthM = calibratedPathLengthM,
             refTempC = refTempC,
             rhFraction = rhFraction,
-            pressurePa = pressurePa
+            pressurePa = pressurePa,
+            echoFingerprint = echoFingerprint
         )
     }
 
@@ -514,7 +525,8 @@ class FmcwChirpProcessor(
         calibratedPathLengthM: Double = Double.NaN,
         refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C,
         rhFraction: Double = CramerAcoustics.DEFAULT_RH_FRACTION,
-        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA
+        pressurePa: Double = CramerAcoustics.DEFAULT_PRESSURE_PA,
+        echoFingerprint: EchoFingerprint? = null
     ): FmcwFrameResult {
         if (left.size < frameSamples || right.size < frameSamples) {
             return FmcwFrameResult(
@@ -542,7 +554,8 @@ class FmcwChirpProcessor(
             calibratedPathLengthM = calibratedPathLengthM,
             refTempC = refTempC,
             rhFraction = rhFraction,
-            pressurePa = pressurePa
+            pressurePa = pressurePa,
+            echoFingerprint = echoFingerprint
         )
     }
 
@@ -554,7 +567,8 @@ class FmcwChirpProcessor(
         calibratedPathLengthM: Double,
         refTempC: Double,
         rhFraction: Double,
-        pressurePa: Double
+        pressurePa: Double,
+        echoFingerprint: EchoFingerprint?
     ): FmcwFrameResult {
         // 1. Check stereo channel separation & incoherent wind on newest N samples
         var sumDiffSq = 0.0
@@ -578,24 +592,18 @@ class FmcwChirpProcessor(
             return FmcwFrameResult(
                 beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
                 isLocked = false, stereoSeparated = false, rightIsFar = polarityScore > 0.0,
-                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase),
+                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (trackedPhaseRad - zeroBaselinePhase),
                 windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen
             )
         }
-        if (windDetected) {
-            return FmcwFrameResult(
-                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
-                isLocked = false, stereoSeparated = true, rightIsFar = polarityScore > 0.0,
-                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase),
-                windDetected = true, windScore = windScore, zeroGen = appliedZeroGen
-            )
-        }
+        // Phase tracking runs on every stereo frame. Low-frequency wind buffeting stays outside the chirp
+        // band, and in-band noise is measured per frame, so wind flags the reading without dropping it.
+        updateDelayTracking(nominalPathLengthM, calibratedPathLengthM, refTempC, rhFraction, pressurePa)
+        if (windDetected) return delayOnlyResult(windDetected = true, windScore = windScore)
 
         // 2. Fast O(N log N) matched-filter chirp sync using stronger (near) channel
         val syncSource = if (sumEnergyL >= sumEnergyR) ringL else ringR
-        val syncOffset = findChirpStartOffset(syncSource)
-        val k0 = syncOffset.first.coerceIn(0, frameSamples)
-        val fracOffset = syncOffset.second // fractional subsample offset in [-0.5, 0.5]
+        val k0 = findChirpStartOffset(syncSource).first.coerceIn(0, frameSamples)
 
         System.arraycopy(ringL, k0, alignedL, 0, frameSamples)
         System.arraycopy(ringR, k0, alignedR, 0, frameSamples)
@@ -614,14 +622,7 @@ class FmcwChirpProcessor(
             mixIm[i] = im
             mixEnergy += r * r + im * im
         }
-        if (mixEnergy <= 1e-18) {
-            return FmcwFrameResult(
-                beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
-                isLocked = false, stereoSeparated = true, rightIsFar = polarityScore > 0.0,
-                deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase),
-                windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen
-            )
-        }
+        if (mixEnergy <= 1e-18) return delayOnlyResult(windDetected = false, windScore = windScore)
 
         // Sub-window impulsive interference clamp (suppresses transient claps/bursts along chirp)
         clampImpulsiveSubwindows(mixRe, mixIm)
@@ -724,7 +725,7 @@ class FmcwChirpProcessor(
         } else {
             Double.NaN
         }
-        val polMinHz = if (band == ChirpBand.SILENT) {
+        val polMinHz = if (band != ChirpBand.WIDE) {
             val floorHz = if (expectedBeatHz.isFinite()) min(15.0, expectedBeatHz * 0.75) else 15.0
             max(fSearchMin, floorHz)
         } else {
@@ -758,16 +759,12 @@ class FmcwChirpProcessor(
         }
         val rightIsFar = polarityScore > 0.0
         if (lastPolaritySet && rightIsFar != lastRightIsFar) {
-            // Polarity flipped: reset phase unwrapper & EMAs so opposite spectrum cannot inject a step jump
-            hasLastPhase = false
+            // Polarity flipped: restart the beat EMAs on the opposite spectrum
             smoothedBeatHz = Double.NaN
             multipathDivEmaHz = 0.0
             multipathDivInit = false
             mainlobeResEma = 0.0
             mainlobeResInit = false
-            peakAmpEma = 0.0
-            peakAmpEmaInit = false
-            consecutiveGlitchFrames = 0
         }
         lastPolaritySet = true
         lastRightIsFar = rightIsFar
@@ -792,7 +789,7 @@ class FmcwChirpProcessor(
         )
         val peakPow = activePower[peakIdx]
         val snrDb = if (peakPow <= 1e-18) -100.0 else (10.0 * (ln(peakPow / noiseFloor) / ln(10.0))).coerceIn(-100.0, 70.0)
-        val isLocked = snrDb.isFinite() && snrDb >= minSnrDb
+        val beatLocked = snrDb.isFinite() && snrDb >= minSnrDb
 
         // 8. Sub-bin log-parabolic beat-frequency interpolation (only on concave-down peak curvature)
         val pL = ln(activePower[(peakIdx - 1).coerceAtLeast(0)].coerceAtLeast(1e-18))
@@ -823,7 +820,7 @@ class FmcwChirpProcessor(
         }
         if (twoTone != null && twoTone.residual <= WIDE_MULTIPATH_TWO_TONE_RES) rawBeatHz = twoTone.mainHz
 
-        if (isLocked && rawBeatHz.isFinite()) {
+        if (beatLocked && rawBeatHz.isFinite()) {
             smoothedBeatHz = if (smoothedBeatHz.isNaN()) {
                 rawBeatHz
             } else {
@@ -831,90 +828,30 @@ class FmcwChirpProcessor(
             }
         }
 
-        // 9. Midpoint isolated air-borne peak phase tracking (cancels 0 Hz structure-borne leakage
-        //    and distant multipath while providing <0.05 K relative deltaT resolution!)
-        val targetZeroGen = pendingZeroGen.get()
-        if (isLocked) {
-            val extGlitch = externalGlitchFlag.getAndSet(false)
-            val curPeakAmp = hypot(activeCurRe[peakIdx], activeCurIm[peakIdx])
-            val ampJump = !extGlitch && peakAmpEmaInit && peakAmpEma > 1e-9 &&
-                (abs(curPeakAmp - peakAmpEma) / peakAmpEma) > MAX_PEAK_AMP_REL_JUMP
-
-            // Evaluate isolated peak complex phase with consistent sign convention (dphi > 0 when T rises):
-            // Both polarities yield signedPhase = -2*pi*f_c*dt + 2*pi*f_d*(fracOffset/fs), so
-            // subtracting syncCorr cancels fractional subsample alignment jitter for BOTH rightIsFar & leftIsFar.
-            val rawPhaseAtBin = atan2(activeCurIm[peakIdx], activeCurRe[peakIdx])
-            val signedPhase = if (rightIsFar) -rawPhaseAtBin else rawPhaseAtBin
-            val syncCorr = TWO_PI * rawBeatHz * (fracOffset / sampleRateHz)
-            val wrapped = CramerAcoustics.wrapPhaseRad(signedPhase - syncCorr)
-
-            if (!peakAmpEmaInit) {
-                peakAmpEma = curPeakAmp
-                peakAmpEmaInit = true
-            }
-
-            if (!hasLastPhase) {
-                // Carry the accumulated delta across a re-anchor (e.g. polarity flip) so the fusion
-                // layer never sees the reset as a temperature step.
-                if (!zeroBaselinePhase.isNaN()) zeroBaselinePhase = wrapped - (unwrappedPhase - zeroBaselinePhase)
-                lastWrappedPhase = wrapped
-                unwrappedPhase = wrapped
-                hasLastPhase = true
-                consecutiveGlitchFrames = 0
-            } else if (extGlitch) {
-                // Permanent clock offset (e.g., AudioTrack underrun): re-anchor immediately without step
-                lastWrappedPhase = wrapped
-                peakAmpEma = curPeakAmp
-                consecutiveGlitchFrames = 0
-            } else {
-                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                val phaseJump = abs(rawDiff) > MAX_PHASE_STEP_RAD
-                if (ampJump || phaseJump) {
-                    consecutiveGlitchFrames++
-                    if (consecutiveGlitchFrames >= PERSISTENT_GLITCH_REANCHOR_FRAMES) {
-                        // Sustained amplitude/phase shift: adopt new steady-state baseline with zero step
-                        consecutiveGlitchFrames = 0
-                        peakAmpEma = curPeakAmp
-                        lastWrappedPhase = wrapped
-                    }
-                    // Transient glitch (< 5 frames): hold peakAmpEma and lastWrappedPhase unchanged
-                    // so returning to normal on the next frame introduces zero permanent phase bias.
-                } else {
-                    consecutiveGlitchFrames = 0
-                    peakAmpEma += PEAK_AMP_EMA_ALPHA * (curPeakAmp - peakAmpEma)
-                    unwrappedPhase += rawDiff
-                    lastWrappedPhase = wrapped
-                }
-            }
-            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
-                zeroBaselinePhase = unwrappedPhase
-                appliedZeroGen = targetZeroGen
-            }
-        } else {
-            consecutiveGlitchFrames = 0
-            if (appliedZeroGen != targetZeroGen) {
-                zeroBaselinePhase = Double.NaN
-                appliedZeroGen = targetZeroGen
-            }
-        }
-
-        val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
+        // 9. Relative deltaT comes from the cross-spectrum delay tracker (updated above), not from this peak
+        val delay = lastDelay
+        val isLocked = delay != null && delay.isTracking
 
         // 10. Split-half chirp beat consistency + Hann-mainlobe residual multipath detector (WIDE mode only)
         var multipathDetected = false
-        if (band == ChirpBand.WIDE && isLocked && rawBeatHz.isFinite()) {
+        if (band == ChirpBand.WIDE && beatLocked && rawBeatHz.isFinite()) {
             val fH1 = computeSplitHalfPeakHz(0, rawBeatHz, rightIsFar)
             val fH2 = computeSplitHalfPeakHz(halfFrameSamples, rawBeatHz, rightIsFar)
-            val rawDivHz = abs(fH1 - fH2)
-            multipathDivEmaHz = if (!multipathDivInit) {
+            val rawDivHz = fH1 - fH2
+            // Average the signed split: averaging |split| rectifies measurement noise into a false echo
+            multipathSplitEmaHz = if (!multipathDivInit) {
                 multipathDivInit = true
                 rawDivHz
             } else {
-                multipathDivEmaHz + MULTIPATH_EMA_ALPHA * (rawDivHz - multipathDivEmaHz)
+                multipathSplitEmaHz + MULTIPATH_EMA_ALPHA * (rawDivHz - multipathSplitEmaHz)
             }
+            multipathDivEmaHz = abs(multipathSplitEmaHz)
             val nearLeakBrotherConfirmed = twoTone != null
-            val rawMainlobeRes = twoTone?.residual
+            val measuredRes = twoTone?.residual
                 ?: computeMainlobeResidual(activeCurRe, activeCurIm, peakIdx, rawBeatHz)
+            // Remove the part of the residual that plain noise at this SNR would produce
+            val noiseRes2 = RESIDUAL_NOISE_PEAK_POWER * noiseFloor / peakPow.coerceAtLeast(1e-18)
+            val rawMainlobeRes = sqrt(max(measuredRes * measuredRes - noiseRes2, 0.0))
             mainlobeResEma = if (!mainlobeResInit) {
                 mainlobeResInit = true
                 rawMainlobeRes
@@ -922,19 +859,24 @@ class FmcwChirpProcessor(
                 mainlobeResEma + MULTIPATH_EMA_ALPHA * (rawMainlobeRes - mainlobeResEma)
             }
             val boundaryClamped = peakIdx <= idxMin + 1 || peakIdx >= idxMax - 1
-            multipathDetected = if (nearLeakBrotherConfirmed) {
-                // When opposite-side -f_near energy confirms a healthy chassis-leak brother peak,
-                // trust the 2-tone Hann residual so normal brother peaks do not starve calibration.
-                boundaryClamped || mainlobeResEma > WIDE_MULTIPATH_TWO_TONE_RES
-            } else {
-                // Echo-only path distortion (no chassis-leak signature) keeps conservative split-half gating.
-                boundaryClamped ||
-                    multipathDivEmaHz > WIDE_MULTIPATH_SPLIT_HZ ||
-                    (multipathDivEmaHz > WIDE_MULTIPATH_JOINT_SPLIT_HZ && mainlobeResEma > WIDE_MULTIPATH_MAINLOBE_RES)
-            }
-        } else if (band == ChirpBand.WIDE && !isLocked) {
+            // Before calibration there is no absolute reading to protect and no fingerprint to compare with
+            multipathDetected = boundaryClamped || (calibratedPathLengthM.isFinite() && run {
+                val normal = echoFingerprint ?: calibratedFingerprint ?: FLAT_MICROPHONES
+                val excessSplitHz = abs(multipathSplitEmaHz - normal.splitHz)
+                val excessResidual = mainlobeResEma - normal.residual
+                if (nearLeakBrotherConfirmed) {
+                    // When opposite-side -f_near energy confirms a healthy chassis-leak brother peak,
+                    // trust the 2-tone Hann residual so normal brother peaks do not hide the reading.
+                    excessResidual > WIDE_MULTIPATH_TWO_TONE_RES
+                } else {
+                    excessSplitHz > WIDE_MULTIPATH_SPLIT_HZ ||
+                        (excessSplitHz > WIDE_MULTIPATH_JOINT_SPLIT_HZ && excessResidual > WIDE_MULTIPATH_MAINLOBE_RES)
+                }
+            })
+        } else if (band == ChirpBand.WIDE) {
             multipathDivInit = false
             multipathDivEmaHz = 0.0
+            multipathSplitEmaHz = 0.0
             mainlobeResInit = false
             mainlobeResEma = 0.0
         }
@@ -942,7 +884,7 @@ class FmcwChirpProcessor(
         // 11. Direct absolute T_amb from beat frequency + calibrated d_STMDD via Cramer (1993)
         //     Restricted strictly to clean, multipath-free WIDE frames (SILENT 4 kHz is relative-only).
         val absTempC = if (band == ChirpBand.WIDE &&
-            isLocked &&
+            beatLocked &&
             !multipathDetected &&
             !windDetected &&
             calibratedPathLengthM.isFinite() &&
@@ -963,17 +905,74 @@ class FmcwChirpProcessor(
         return FmcwFrameResult(
             beatFreqHz = rawBeatHz,
             smoothedBeatFreqHz = smoothedBeatHz,
-            snrDb = snrDb,
+            snrDb = if (delay != null && isLocked) delay.snrDb else snrDb,
             isLocked = isLocked,
             stereoSeparated = true,
             rightIsFar = rightIsFar,
-            deltaPhaseFromZeroRad = deltaZero,
+            deltaPhaseFromZeroRad = deltaPhaseFromZero(),
             windDetected = windDetected,
             windScore = windScore,
             zeroGen = appliedZeroGen,
             absoluteTempC = absTempC,
             multipathDetected = multipathDetected,
-            multipathScoreHz = if (band == ChirpBand.WIDE) multipathDivEmaHz else 0.0
+            multipathScoreHz = if (band == ChirpBand.WIDE) multipathDivEmaHz else 0.0,
+            deltaPhaseSigmaRad = if (isLocked && delay != null) phaseSigma(delay) else Double.NaN,
+            sceneDisturbed = delay?.sceneDisturbed ?: false
+        )
+    }
+
+    /** Feed both raw channels to the delay tracker and apply any pending zero request. */
+    private fun updateDelayTracking(
+        nominalPathLengthM: Double,
+        calibratedPathLengthM: Double,
+        refTempC: Double,
+        rhFraction: Double,
+        pressurePa: Double
+    ) {
+        val pathM = (if (calibratedPathLengthM.isFinite()) calibratedPathLengthM else nominalPathLengthM)
+            .let { if (it.isFinite()) it.coerceIn(0.03, 0.24) else 0.14 }
+        val speedMps = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
+        val est = delayTracker.push(ringL, ringR, pathM, speedMps)
+        lastDelay = est
+        // Warmer air shortens the delay: positive phase = warmer
+        if (est.isTracking) trackedPhaseRad = -TWO_PI * band.centerFreqHz * est.deltaTauSec
+
+        val targetZeroGen = pendingZeroGen.get()
+        if (est.isTracking) {
+            if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
+                zeroBaselinePhase = trackedPhaseRad
+                delayTracker.onZeroed()
+                appliedZeroGen = targetZeroGen
+            }
+        } else if (appliedZeroGen != targetZeroGen) {
+            zeroBaselinePhase = Double.NaN
+            appliedZeroGen = targetZeroGen
+        }
+    }
+
+    private fun deltaPhaseFromZero(): Double =
+        if (zeroBaselinePhase.isNaN()) 0.0 else trackedPhaseRad - zeroBaselinePhase
+
+    private fun phaseSigma(est: CrossSpectrumDelayTracker.Estimate): Double =
+        TWO_PI * band.centerFreqHz * est.sigmaTauSec
+
+    /** Result for frames where the beat analysis is skipped but delay tracking continues. */
+    private fun delayOnlyResult(windDetected: Boolean, windScore: Double): FmcwFrameResult {
+        val est = lastDelay
+        val locked = est != null && est.isTracking
+        return FmcwFrameResult(
+            beatFreqHz = Double.NaN,
+            smoothedBeatFreqHz = smoothedBeatHz,
+            snrDb = est?.snrDb ?: -100.0,
+            isLocked = locked,
+            stereoSeparated = true,
+            rightIsFar = polarityScore > 0.0,
+            deltaPhaseFromZeroRad = deltaPhaseFromZero(),
+            windDetected = windDetected,
+            windScore = windScore,
+            zeroGen = appliedZeroGen,
+            deltaPhaseSigmaRad = if (locked && est != null) phaseSigma(est) else Double.NaN,
+            sceneDisturbed = est?.sceneDisturbed ?: false
         )
     }
 
@@ -1229,7 +1228,8 @@ class FmcwChirpProcessor(
 
     /**
      * Solve exact effective speaker-to-two-microphone distance difference d_STMDD (m)
-     * from an averaged beat frequency at a known reference temperature using Cramer (1993).
+     * from an averaged beat frequency at a known reference temperature using Cramer (1993), and remember
+     * the current [EchoFingerprint] as this phone's normal.
      */
     fun calibratePathLengthM(
         meanBeatFreqHz: Double,
@@ -1240,8 +1240,14 @@ class FmcwChirpProcessor(
         if (!meanBeatFreqHz.isFinite() || meanBeatFreqHz <= 1.0 || !refTempC.isFinite()) return Double.NaN
         val cRef = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
         val d = (cRef * meanBeatFreqHz * durationSec) / band.bandwidthHz
-        return if (d.isFinite() && d in 0.02..0.24) d else Double.NaN
+        if (!d.isFinite() || d !in 0.02..0.24) return Double.NaN
+        currentEchoFingerprint()?.let { calibratedFingerprint = it }
+        return d
     }
+
+    /** Current echo-gate reading, to be stored with a calibration; null until WIDE has locked. */
+    fun currentEchoFingerprint(): EchoFingerprint? =
+        if (multipathDivInit && mainlobeResInit) EchoFingerprint(multipathSplitEmaHz, mainlobeResEma) else null
 
     private fun findChirpStartOffset(buf2N: DoubleArray): Pair<Int, Double> {
         syncRe.fill(0.0)

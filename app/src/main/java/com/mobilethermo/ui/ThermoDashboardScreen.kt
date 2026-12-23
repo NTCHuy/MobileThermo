@@ -113,7 +113,7 @@ data class ThermoUiState(
     val acousticEnabled: Boolean = false,
     val acousticStatus: AcousticInterferometerEngine.Status = AcousticInterferometerEngine.Status.IDLE,
     val acousticCaptureMode: AcousticInterferometerEngine.CaptureMode = AcousticInterferometerEngine.CaptureMode.NONE,
-    val chirpBand: ChirpBand = ChirpBand.SILENT,
+    val chirpBand: ChirpBand = ChirpBand.HIGH,
     val beatFreqHz: Double = Double.NaN,
     val windDetected: Boolean = false,
     val multipathDetected: Boolean = false,
@@ -139,6 +139,9 @@ data class ThermoUiState(
     val profileAutoMatched: Boolean = true,
     val availableProfiles: List<DeviceHardwareProfile> = DeviceHardwareCatalog.builtInProfiles,
     val catalogSyncStatus: CatalogSyncStatus = CatalogSyncStatus.LOCAL,
+    val isRecording: Boolean = false,
+    val recordingSec: Int = 0,
+    val recordingReady: Boolean = false,
     val samples: List<WaveformPoint> = emptyList()
 )
 
@@ -167,13 +170,16 @@ fun ThermoDashboardScreen(
     onApplyReferenceTemp: (Double) -> Unit = {},
     onApplyReferenceAnchor: (Double) -> Unit = {},
     onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
-    onSyncCatalog: () -> Unit = {}
+    onSyncCatalog: () -> Unit = {},
+    onRecord: () -> Unit = {},
+    onNewRecording: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var pendingRefTemp by rememberSaveable { mutableStateOf<Double?>(null) }
     var showCalDialog by rememberSaveable { mutableStateOf(false) }
     var showDeviceDialog by rememberSaveable { mutableStateOf(false) }
+    var showRecordingDialog by rememberSaveable { mutableStateOf(false) }
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -315,7 +321,29 @@ fun ThermoDashboardScreen(
             onZero = onZero,
             onSweep = ::requestOrSweep,
             onToggleAcoustic = { requestOrToggleAcoustic(!state.acousticEnabled) },
-            onExportCsv = onExportCsv
+            onExportCsv = onExportCsv,
+            isRecording = state.isRecording,
+            recordingSec = state.recordingSec,
+            recordingReady = state.recordingReady,
+            onRecord = {
+                if (state.recordingReady && !state.isRecording) showRecordingDialog = true else onRecord()
+            }
+        )
+    }
+
+    if (showRecordingDialog) {
+        RecordingDialog(
+            seconds = state.recordingSec,
+            canRecord = state.acousticEnabled,
+            onSend = {
+                showRecordingDialog = false
+                onRecord()
+            },
+            onNew = {
+                showRecordingDialog = false
+                onNewRecording()
+            },
+            onDismiss = { showRecordingDialog = false }
         )
     }
 
@@ -467,13 +495,23 @@ private fun TopStatusBar(
                 onClick = onToggleThermalRc
             )
             val isWide = state.chirpBand == ChirpBand.WIDE
+            val (bandLabel, bandDesc) = when (state.chirpBand) {
+                ChirpBand.HIGH -> "14-21K" to "Faintly audible 14 to 21 kHz, steadiest"
+                ChirpBand.SILENT -> "17-21K" to "Near-ultrasonic 17 to 21 kHz"
+                ChirpBand.WIDE -> "WIDE 20K" to "Wideband 1 to 21 kHz"
+            }
+            val nextBandClickLabel = when (state.chirpBand.next()) {
+                ChirpBand.HIGH -> "Switch to 14-21 kHz chirp"
+                ChirpBand.SILENT -> "Switch to 17-21 kHz near-ultrasonic chirp"
+                ChirpBand.WIDE -> "Switch to wideband phase-whitened chirp"
+            }
             ChannelTogglePill(
-                label = if (isWide) "WIDE 20K" else "17-21K",
+                label = bandLabel,
                 enabled = true,
                 active = isWide || state.acousticEnabled,
                 activeColor = if (isWide) ThermoColors.WarmingAmber else ThermoColors.CoolingCyan,
-                onClickLabel = if (isWide) "Switch to 17-21 kHz near-ultrasonic chirp" else "Switch to wideband phase-whitened chirp",
-                stateDesc = if (isWide) "Wideband 1 to 21 kHz" else "Near-ultrasonic 17 to 21 kHz",
+                onClickLabel = nextBandClickLabel,
+                stateDesc = bandDesc,
                 onClick = onToggleChirpBand
             )
             val hasCalPath = state.calibratedPathLengthM.isFinite()
@@ -1076,13 +1114,7 @@ private fun MetricStrip2x2(state: ThermoUiState) {
                         "WIND" to ThermoColors.WarmingAmber
                     }
                 }
-                state.multipathDetected -> {
-                    if (state.snrDb.isFinite()) {
-                        String.format(Locale.US, "ECHO · %.0f dB", state.snrDb) to ThermoColors.WarmingAmber
-                    } else {
-                        "ECHO" to ThermoColors.WarmingAmber
-                    }
-                }
+                state.multipathDetected -> "ECHO · HOLD" to ThermoColors.WarmingAmber
                 state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC &&
                     state.beatFreqHz.isFinite() -> {
                     val text = if (state.snrDb.isFinite()) {
@@ -1166,11 +1198,15 @@ private fun BottomControlBar(
     onZero: () -> Unit,
     onSweep: () -> Unit,
     onToggleAcoustic: () -> Unit,
-    onExportCsv: () -> Unit
+    onExportCsv: () -> Unit,
+    isRecording: Boolean,
+    recordingSec: Int,
+    recordingReady: Boolean,
+    onRecord: () -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         ActionButton(
             label = "ZERO",
@@ -1194,12 +1230,86 @@ private fun BottomControlBar(
             modifier = Modifier.weight(1.1f)
         )
         ActionButton(
+            label = when {
+                isRecording -> "STOP $recordingSec"
+                recordingReady -> "REC ✓"
+                else -> "REC"
+            },
+            contentDesc = when {
+                isRecording -> "Stop recording, $recordingSec seconds recorded"
+                recordingReady -> "Send the finished recording or start a new one"
+                else -> "Record 14 to 21 kilohertz sound only, without speech"
+            },
+            accent = when {
+                isRecording -> ThermoColors.WarmingAmber
+                recordingReady -> ThermoColors.ActiveEmerald
+                else -> null
+            },
+            onClick = onRecord,
+            modifier = Modifier.weight(1.1f),
+            enabled = acousticEnabled || isRecording || recordingReady
+        )
+        ActionButton(
             label = "CSV",
             contentDesc = "Export telemetry CSV log",
             accent = null,
             onClick = onExportCsv,
-            modifier = Modifier.weight(0.9f)
+            modifier = Modifier.weight(0.8f)
         )
+    }
+}
+
+@Composable
+private fun RecordingDialog(
+    seconds: Int,
+    canRecord: Boolean,
+    onSend: () -> Unit,
+    onNew: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThermoColors.Surface)
+                .border(1.dp, ThermoColors.Border, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "RECORDING",
+                    style = ThermoTypography.BrandTitle,
+                    color = ThermoColors.TextPrimary
+                )
+                Text(
+                    text = "$seconds S · 14-21 KHZ ONLY · NO SPEECH",
+                    style = ThermoTypography.Pill,
+                    color = ThermoColors.TextSecondary
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ActionButton(
+                    label = "SEND",
+                    contentDesc = "Send the recording",
+                    accent = ThermoColors.ActiveEmerald,
+                    onClick = onSend,
+                    modifier = Modifier.weight(1f)
+                )
+                ActionButton(
+                    label = "NEW REC",
+                    contentDesc = "Discard this recording and start a new one",
+                    accent = null,
+                    enabled = canRecord,
+                    onClick = onNew,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
     }
 }
 

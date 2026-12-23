@@ -18,6 +18,7 @@ import android.provider.Settings
 import com.mobilethermo.physics.BatteryChargeState
 import com.mobilethermo.physics.BatteryCurrentNormalizer
 import com.mobilethermo.physics.BatteryEquilibriumTracker
+import com.mobilethermo.physics.BatteryReadingGuard
 import com.mobilethermo.physics.BatteryStability
 import com.mobilethermo.physics.DeviceMotionRegime
 import com.mobilethermo.physics.ThermalRcKalmanEstimator
@@ -35,6 +36,8 @@ import kotlin.math.abs
 class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     companion object {
+        /** BatteryManager.EXTRA_SEQUENCE, which the public SDK hides. */
+        private const val EXTRA_SEQUENCE = "seq"
         internal const val MICRO_AMP_THRESHOLD = 4_500L
 
         internal fun shouldLatchMicroAmps(rawCurrent: Long, avgCurrent: Long = Int.MIN_VALUE.toLong()): Boolean {
@@ -61,14 +64,17 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val hwAmbientTempC: Double? = null,
         val hwHumidityPercent: Double? = null,
         val hwPressureHpa: Double? = null,
-        val isAvailable: Boolean = false
+        val isAvailable: Boolean = false,
+        /** Increases when earlier battery readings turned out to be wrong and the estimate started over. */
+        val restartCount: Int = 0
     )
 
     private data class BatterySnapshot(
         val tempC: Double = Double.NaN,
         val voltageMv: Int = 3850,
         val plugged: Int = 0,
-        val status: Int = BatteryManager.BATTERY_STATUS_UNKNOWN
+        val status: Int = BatteryManager.BATTERY_STATUS_UNKNOWN,
+        val updateSeq: Long = 0L
     )
 
     private val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -77,7 +83,11 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     private val stateLock = Any()
     private val estimator = ThermalRcKalmanEstimator()
+    private var pendingAmbientStepC = 0.0
+    private var ambientTracked = false
     private val equilibriumTracker = BatteryEquilibriumTracker()
+    private val readingGuard = BatteryReadingGuard()
+    private var restartCount = 0
     private val _reading = MutableStateFlow(ThermalReading())
     val reading: StateFlow<ThermalReading> = _reading.asStateFlow()
 
@@ -109,13 +119,13 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     fun start() {
         if (registered) return
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val sticky = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        // The stored broadcast returned here is also delivered to the receiver, together with newer ones it hides
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             context.registerReceiver(batteryReceiver, filter)
         }
         registered = true
-        if (sticky != null) parseBatteryIntent(sticky)
 
         // Optional environmental sensors (only present on select devices)
         sensorManager.getDefaultSensor(Sensor.TYPE_AMBIENT_TEMPERATURE)?.let {
@@ -141,7 +151,10 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     fun resetEstimator() {
         synchronized(stateLock) {
             estimator.reset()
+            pendingAmbientStepC = 0.0
+            ambientTracked = false
             equilibriumTracker.reset()
+            readingGuard.reset()
             lastSampleElapsedMs = 0L
             sessionForceMicroAmps = null
             consecutiveMicroAmpSpikes = 0
@@ -175,9 +188,17 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         hwPressHpa = null
     }
 
+    /** Report an ambient change measured acoustically; applied on the next [refresh]. */
+    fun reportAcousticAmbientStep(stepC: Double, tracking: Boolean) {
+        synchronized(stateLock) {
+            if (stepC.isFinite()) pendingAmbientStepC += stepC
+            ambientTracked = tracking
+        }
+    }
+
     /** Called periodically from Dispatchers.Default loop to propagate the Thermal-RC Kalman filter. */
     fun refresh(motionRegime: DeviceMotionRegime = DeviceMotionRegime.STATIONARY_FLAT): ThermalReading {
-        val snap = batterySnapshot
+        var snap = batterySnapshot
         val nowMs = SystemClock.elapsedRealtime()
 
         val chargeState = when {
@@ -233,6 +254,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val baselineW = 0.25 + 0.80 * screenFrac
 
         return synchronized(stateLock) {
+            // A restart may have replaced the temperature since the snapshot was taken
+            snap = snap.copy(tempC = batterySnapshot.tempC, updateSeq = batterySnapshot.updateSeq)
             val dtSec = if (lastSampleElapsedMs == 0L) {
                 1.0
             } else {
@@ -279,13 +302,17 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                     pSelfW = pSelfW,
                     dtSec = dtSec,
                     isCharging = elevatedSelfHeat,
-                    motionRegime = motionRegime
+                    motionRegime = motionRegime,
+                    knownAmbientStepC = pendingAmbientStepC,
+                    ambientTracked = ambientTracked
                 )
+                pendingAmbientStepC = 0.0
             }
 
             val stab = equilibriumTracker.update(
                 elapsedSec = nowMs / 1000.0,
                 tbC = snap.tempC,
+                updateSeq = snap.updateSeq,
                 isDischarging = isUnplugged && !isCharging,
                 isStillFlat = motionRegime == DeviceMotionRegime.STATIONARY_FLAT,
                 isAdpfThrottled = adpfSoCSelfHeat
@@ -309,7 +336,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
                 hwAmbientTempC = hwAmbC,
                 hwHumidityPercent = hwRhPct,
                 hwPressureHpa = hwPressHpa,
-                isAvailable = snap.tempC.isFinite()
+                isAvailable = snap.tempC.isFinite(),
+                restartCount = restartCount
             )
             _reading.value = r
             r
@@ -318,17 +346,33 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     private fun parseBatteryIntent(intent: Intent) {
         val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-        val prev = batterySnapshot
-        val tempC = if (rawTemp in -300..850) rawTemp / 10.0 else prev.tempC
-        val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, prev.voltageMv)
-        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
-        batterySnapshot = BatterySnapshot(
-            tempC = tempC,
-            voltageMv = voltageMv,
-            plugged = plugged,
-            status = status
-        )
+        val sequence = intent.getIntExtra(EXTRA_SEQUENCE, BatteryReadingGuard.NO_SEQUENCE)
+        synchronized(stateLock) {
+            val prev = batterySnapshot
+            var tempC = prev.tempC
+            var updateSeq = prev.updateSeq
+            if (rawTemp in -300..850) {
+                tempC = rawTemp / 10.0
+                when (readingGuard.check(SystemClock.elapsedRealtime() / 1000.0, tempC, sequence)) {
+                    BatteryReadingGuard.Verdict.OUTDATED -> return
+                    BatteryReadingGuard.Verdict.ACCEPT -> Unit
+                    BatteryReadingGuard.Verdict.RESTART -> {
+                        estimator.reset()
+                        equilibriumTracker.reset()
+                        pendingAmbientStepC = 0.0
+                        restartCount++
+                    }
+                }
+                updateSeq++
+            }
+            batterySnapshot = BatterySnapshot(
+                tempC = tempC,
+                voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, prev.voltageMv),
+                plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0),
+                status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN),
+                updateSeq = updateSeq
+            )
+        }
     }
 
     // Android provides no public API for OEM-customized SCREEN_BRIGHTNESS upper bounds across API 24-35.
