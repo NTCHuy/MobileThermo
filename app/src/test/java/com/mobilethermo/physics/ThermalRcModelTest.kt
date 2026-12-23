@@ -151,36 +151,79 @@ class ThermalRcModelTest {
         assertEquals("HELD_IN_HAND must not artificially shrink R_th", flatInit, handInit, 1e-6)
     }
 
+    /** Real phones refresh the battery temperature about once a minute; the app polls it twice a second. */
+    private class PolledBattery(val tracker: BatteryEquilibriumTracker, val refreshSec: Double = 64.0) {
+        var t = 0.0
+        var seq = 0L
+        private var held = Double.NaN
+        private var lastRefresh = Double.NEGATIVE_INFINITY
+
+        fun run(seconds: Double, discharging: Boolean = true, flat: Boolean = true, tempC: (Double) -> Double): BatteryStability {
+            var state = BatteryStability.SETTLING
+            repeat((seconds * 2).toInt()) {
+                if (t - lastRefresh >= refreshSec) {
+                    held = Math.round(tempC(t) * 10.0) / 10.0
+                    lastRefresh = t
+                    seq++
+                }
+                state = tracker.update(t, held, seq, discharging, flat, isAdpfThrottled = false).stability
+                t += 0.5
+            }
+            return state
+        }
+    }
+
     @Test
     fun batteryEquilibriumTracker_locksOnlyWhenFlatStillAndDischarging() {
-        val tracker = BatteryEquilibriumTracker()
-        var t = 0.0
+        val battery = PolledBattery(BatteryEquilibriumTracker())
+        assertEquals("cooling", BatteryStability.SETTLING, battery.run(300.0) { 34.0 - 0.01 * it })
+        assertEquals("charging", BatteryStability.SETTLING, battery.run(300.0, discharging = false) { 31.0 })
+        assertEquals("flat, idle and discharging", BatteryStability.LOCKED, battery.run(300.0) { 31.0 })
+        assertEquals("picked up", BatteryStability.SETTLING, battery.run(0.5, flat = false) { 31.0 })
+    }
 
-        // 1. Rapidly cooling battery (-0.01 C/s = -0.6 C/min) -> stays SETTLING
-        var res = tracker.update(t, 34.0, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
-        repeat(60) {
-            t += 0.5
-            res = tracker.update(t, 34.0 - 0.01 * t, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
+    @Test
+    fun batteryEquilibriumTracker_waitBetweenUpdatesIsNotMistakenForSteady() {
+        // 0.3 C/min cooling, seen as 60 s of silence and then a step
+        val battery = PolledBattery(BatteryEquilibriumTracker())
+        repeat(20) {
+            assertEquals(BatteryStability.SETTLING, battery.run(30.0) { t -> 30.0 - 0.005 * t })
         }
-        assertEquals(BatteryStability.SETTLING, res.stability)
+        // A perfectly steady phone also needs several updates before it may lock
+        val steady = PolledBattery(BatteryEquilibriumTracker())
+        assertEquals(BatteryStability.SETTLING, steady.run(100.0) { 25.0 })
+        assertEquals(BatteryStability.LOCKED, steady.run(60.0) { 25.0 })
+    }
 
-        // 2. Flat temperature while charging -> stays SETTLING
-        repeat(80) {
-            t += 0.5
-            res = tracker.update(t, 31.0, isDischarging = false, isStillFlat = true, isAdpfThrottled = false)
+    @Test
+    fun batteryReadingGuard_restartsAfterStaleCachedValueAndIgnoresSingleGlitch() {
+        val guard = BatteryReadingGuard()
+        // Values recorded on a Redmi Note 13: cached 35.8 C, first real reading 26.3 C half a second later
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(0.0, 35.8, isCached = true))
+        assertEquals(BatteryReadingGuard.Verdict.RESTART, guard.check(0.5, 26.3, isCached = false))
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(83.0, 26.0, isCached = false))
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(147.0, 25.8, isCached = false))
+        // One odd reading is ignored, a repeated one is believed
+        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(150.0, 45.0, isCached = false))
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(211.0, 25.7, isCached = false))
+        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(212.0, 40.0, isCached = false))
+        assertEquals(BatteryReadingGuard.Verdict.RESTART, guard.check(213.0, 40.1, isCached = false))
+        // Fast charging warms by 2 C per minute and must pass
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(273.0, 42.1, isCached = false))
+        // A stale cached value after a short pause must not replace good readings
+        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(275.0, 30.0, isCached = true))
+    }
+
+    @Test
+    fun startingGuess_doesNotDependOnLaunchPowerSpike() {
+        fun guess(power: List<Double>): Double {
+            val e = ThermalRcKalmanEstimator(nominalRthKPerW = 4.6, nominalTauSec = 920.0)
+            power.forEach { e.update(26.3, it, 0.5, false, DeviceMotionRegime.STATIONARY_FLAT) }
+            return e.tAmbEstC
         }
-        assertEquals(BatteryStability.SETTLING, res.stability)
-
-        // 3. Flat temperature while discharging & stationary flat for >= 35 s -> transitions to LOCKED
-        repeat(80) {
-            t += 0.5
-            res = tracker.update(t, 31.0, isDischarging = true, isStillFlat = true, isAdpfThrottled = false)
-        }
-        assertEquals("Expected LOCKED after sustained flat discharging stillness", BatteryStability.LOCKED, res.stability)
-
-        // 4. Phone picked up (not flat) -> immediately drops back to SETTLING
-        t += 0.5
-        res = tracker.update(t, 31.0, isDischarging = true, isStillFlat = false, isAdpfThrottled = false)
-        assertEquals(BatteryStability.SETTLING, res.stability)
+        // First power samples of the same recording
+        val spike = guess(listOf(1.60, 1.17, 0.51, 0.79, 0.72, 0.60))
+        val calm = guess(listOf(0.51, 0.79, 0.72, 0.60, 0.70, 0.46))
+        assertEquals(calm, spike, 0.5)
     }
 }

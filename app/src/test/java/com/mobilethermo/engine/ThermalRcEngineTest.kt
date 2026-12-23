@@ -1,13 +1,19 @@
 package com.mobilethermo.engine
 
+import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.BatteryManager
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -52,6 +58,33 @@ class ThermalRcEngineTest {
         assertNull(after.hwAmbientTempC)
         assertNull(after.hwHumidityPercent)
         assertNull(after.hwPressureHpa)
+        engine.stop()
+    }
+
+    @Test
+    fun staleStoredBatteryReading_isReplacedAndEstimateStartsOver() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        fun battery(tenthsC: Int) = Intent(Intent.ACTION_BATTERY_CHANGED).apply {
+            putExtra(BatteryManager.EXTRA_TEMPERATURE, tenthsC)
+            putExtra(BatteryManager.EXTRA_VOLTAGE, 4_000)
+            putExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_DISCHARGING)
+            putExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        }
+        // Seen on a Redmi Note 13: Android first hands out an old 35.8 C, the real value is 26.3 C
+        app.sendStickyBroadcast(battery(358))
+        val engine = ThermalRcEngine(app)
+        engine.start()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val stale = engine.refresh()
+        assertEquals(35.8, stale.batteryTempC, 0.01)
+        assertEquals(0, stale.restartCount)
+
+        app.sendBroadcast(battery(263))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val real = engine.refresh()
+        assertEquals(26.3, real.batteryTempC, 0.01)
+        assertEquals(1, real.restartCount)
+        assertTrue("ambient still follows the old reading: ${real.rcAmbientEstimateC}", real.rcAmbientEstimateC < 26.3)
         engine.stop()
     }
 }

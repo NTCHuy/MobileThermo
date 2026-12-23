@@ -139,6 +139,9 @@ data class ThermoUiState(
     val profileAutoMatched: Boolean = true,
     val availableProfiles: List<DeviceHardwareProfile> = DeviceHardwareCatalog.builtInProfiles,
     val catalogSyncStatus: CatalogSyncStatus = CatalogSyncStatus.LOCAL,
+    val isRecording: Boolean = false,
+    val recordingSec: Int = 0,
+    val recordingReady: Boolean = false,
     val samples: List<WaveformPoint> = emptyList()
 )
 
@@ -167,7 +170,8 @@ fun ThermoDashboardScreen(
     onApplyReferenceTemp: (Double) -> Unit = {},
     onApplyReferenceAnchor: (Double) -> Unit = {},
     onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
-    onSyncCatalog: () -> Unit = {}
+    onSyncCatalog: () -> Unit = {},
+    onRecord: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -315,7 +319,11 @@ fun ThermoDashboardScreen(
             onZero = onZero,
             onSweep = ::requestOrSweep,
             onToggleAcoustic = { requestOrToggleAcoustic(!state.acousticEnabled) },
-            onExportCsv = onExportCsv
+            onExportCsv = onExportCsv,
+            isRecording = state.isRecording,
+            recordingSec = state.recordingSec,
+            recordingReady = state.recordingReady,
+            onRecord = onRecord
         )
     }
 
@@ -1176,11 +1184,15 @@ private fun BottomControlBar(
     onZero: () -> Unit,
     onSweep: () -> Unit,
     onToggleAcoustic: () -> Unit,
-    onExportCsv: () -> Unit
+    onExportCsv: () -> Unit,
+    isRecording: Boolean,
+    recordingSec: Int,
+    recordingReady: Boolean,
+    onRecord: () -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         ActionButton(
             label = "ZERO",
@@ -1204,11 +1216,31 @@ private fun BottomControlBar(
             modifier = Modifier.weight(1.1f)
         )
         ActionButton(
+            label = when {
+                isRecording -> "STOP $recordingSec"
+                recordingReady -> "SEND"
+                else -> "REC"
+            },
+            contentDesc = when {
+                isRecording -> "Stop recording, $recordingSec seconds recorded"
+                recordingReady -> "Send the recording"
+                else -> "Record 14 to 21 kilohertz sound only, without speech"
+            },
+            accent = when {
+                isRecording -> ThermoColors.WarmingAmber
+                recordingReady -> ThermoColors.ActiveEmerald
+                else -> null
+            },
+            onClick = onRecord,
+            modifier = Modifier.weight(1.1f),
+            enabled = acousticEnabled || isRecording || recordingReady
+        )
+        ActionButton(
             label = "CSV",
             contentDesc = "Export telemetry CSV log",
             accent = null,
             onClick = onExportCsv,
-            modifier = Modifier.weight(0.9f)
+            modifier = Modifier.weight(0.8f)
         )
     }
 }

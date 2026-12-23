@@ -53,6 +53,17 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    },
+                    onRecord = {
+                        if (viewModel.toggleRecording()) {
+                            lifecycleScope.launch {
+                                viewModel.buildRecordingShareIntent()?.let { shareIntent ->
+                                    runCatching {
+                                        startActivity(Intent.createChooser(shareIntent, "Send recording"))
+                                    }
+                                }
+                            }
+                        }
                     }
                 )
             }

@@ -36,10 +36,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.StringWriter
+import java.io.Writer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class MobileThermoViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -440,6 +444,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     private var backgroundedElapsedMs = 0L
     private var startupSettleTicks = 0
     private var startupSettled = false
+    private var lastThermalRestartCount = 0
     private var loopJob: Job? = null
     @Volatile private var isForeground = false
     // BATT ON by default for immediate zero-setup T_amb on app open
@@ -556,6 +561,16 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                 var shouldStopAcousticAfterRollback = false
 
                 val fused = synchronized(fusionLock) {
+                    // The first battery reading after launch can be an old stored one. Once it is disproved, nothing
+                    // built on it may survive in the fused estimate. A temperature typed in by the user stays.
+                    if (thermal.restartCount != lastThermalRestartCount) {
+                        lastThermalRestartCount = thermal.restartCount
+                        if (useBatteryRc && !hasSessionRef) {
+                            fusionFilter.reset()
+                            startupSettleTicks = 0
+                            startupSettled = false
+                        }
+                    }
                     val zeroReady = acoustic.zeroGen >= expectedAcousticZeroGen
                     // The dual-mic tracker measures deltaT from a fixed reference, so a change that happened while
                     // the gate was closed is recovered from the last good value. Mono CW phase has to re-anchor.
@@ -885,6 +900,9 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                         calibrationMessage = calibrationMessage,
                         referenceTempC = activeReferenceTempC,
                         calibratedPathLengthM = activeCalibratedPathM,
+                        isRecording = acousticEngine.isRecording(),
+                        recordingSec = acousticEngine.currentRecording()?.seconds?.toInt() ?: 0,
+                        recordingReady = hasFinishedRecording(),
                         samples = waveSnapshot
                     )
                 }
@@ -1417,73 +1435,121 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         acousticEngine.requestCarrierSweep()
     }
 
+    /**
+     * REC button: starts a recording, or stops the active one.
+     * Returns true when a recording is ready to be shared with [buildRecordingShareIntent].
+     */
+    fun toggleRecording(): Boolean {
+        if (acousticEngine.isRecording()) {
+            acousticEngine.stopRecording()
+        } else if (!hasFinishedRecording()) {
+            acousticEngine.startRecording()
+        }
+        val ready = hasFinishedRecording()
+        _uiState.update {
+            it.copy(isRecording = acousticEngine.isRecording(), recordingSec = 0, recordingReady = ready)
+        }
+        return ready
+    }
+
+    private fun hasFinishedRecording(): Boolean =
+        acousticEngine.currentRecording()?.let { it.isFinished && it.startedAtEpochMs > 0L } == true
+
+    /** Zip with the 14-21 kHz sound (WAV), the telemetry of the same session (CSV) and a short description. */
+    suspend fun buildRecordingShareIntent(): Intent? = withContext(Dispatchers.IO) {
+        val recording = acousticEngine.currentRecording()?.takeIf { it.isFinished } ?: return@withContext null
+        val rows = synchronized(csvBuffer) { csvBuffer.toList() }
+        val file = File(exportDir(), "mobilethermo_recording_${recording.startedAtEpochMs}.zip")
+        ZipOutputStream(file.outputStream().buffered()).use { zip ->
+            zip.putNextEntry(ZipEntry("info.txt"))
+            val startIso = isoFormatLocal.get()?.format(Date(recording.startedAtEpochMs)) ?: ""
+            zip.write(
+                ("start_iso=$startIso\nstart_epoch_ms=${recording.startedAtEpochMs}\n" +
+                    "seconds=${recording.seconds}\nsample_rate_hz=${recording.sampleRateHz}\n" +
+                    "channels=${recording.channels}\n" +
+                    "content=14-21 kHz only, lower frequencies removed before storage\n").toByteArray()
+            )
+            zip.putNextEntry(ZipEntry("sound_14_21khz.wav"))
+            recording.writeWav(zip)
+            zip.putNextEntry(ZipEntry("telemetry.csv"))
+            zip.write(StringWriter().also { writeCsv(it, rows) }.toString().toByteArray())
+            zip.closeEntry()
+        }
+        shareIntent(file, "application/zip", "MobileThermo recording")
+    }
+
     suspend fun buildCsvShareIntent(): Intent? = withContext(Dispatchers.IO) {
         val rows = synchronized(csvBuffer) { csvBuffer.toList() }
         if (rows.isEmpty()) return@withContext null
+        val file = File(exportDir(), "mobilethermo_${System.currentTimeMillis()}.csv")
+        file.bufferedWriter().use { writeCsv(it, rows) }
+        shareIntent(file, "text/csv", "MobileThermo Telemetry CSV")
+    }
 
-        val ctx = getApplication<Application>()
-        val exportDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
-
+    /** Cache folder for shared files; anything older than a day is removed. */
+    private fun exportDir(): File {
+        val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
         val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
-        exportDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".csv") && f.lastModified() < cutoffMs) {
-                f.delete()
-            }
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.extension in setOf("csv", "zip") && f.lastModified() < cutoffMs) f.delete()
         }
+        return dir
+    }
 
-        val file = File(exportDir, "mobilethermo_${System.currentTimeMillis()}.csv")
+    private fun shareIntent(file: File, mimeType: String, subject: String): Intent {
+        val ctx = getApplication<Application>()
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            clipData = ClipData.newRawUri(subject, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun writeCsv(w: Writer, rows: List<CsvRow>) {
         val model = sanitizeCsvMeta("${Build.MANUFACTURER} ${Build.MODEL}")
         val profileName = sanitizeCsvMeta(selectedProfile.displayName)
         val profileSpec = sanitizeCsvMeta(selectedProfile.specSummary)
         val rhSource = if (lastHasHwHumidity) "HW" else "STD 50%"
         val pressSource = if (lastHasHwPressure) "HW" else "STD 1013.25 hPa"
 
-        file.bufferedWriter().use { w ->
-            w.appendLine("# MobileThermo Telemetry Export (Device: $model, Profile: $profileName [$profileSpec], RH: $rhSource, P: $pressSource, API ${Build.VERSION.SDK_INT})")
-            w.appendLine("timestamp_iso,elapsed_s,delta_t_c,t_amb_c,u95_c,t_batt_c,p_self_w,batt_stability,carrier_hz,beat_hz,fmcw_abs_t_c,snr_db,imu_var,confidence,motion_regime,acoustic_status,mic_mode,chirp_band,wind_detected,acoustic_active,hw_therm_active,multipath_detected,sensor_conflict,acoustic_delta_t_c,acoustic_sigma_c,path_length_m,abs_echo_blocked")
-            for (r in rows) {
-                fun fmt(v: Double, p: Int = 3) = if (v.isFinite()) String.format(Locale.US, "%.${p}f", v) else ""
-                w.appendLine(
-                    listOf(
-                        r.timestampIso,
-                        fmt(r.elapsedSec, 2),
-                        fmt(r.deltaTC, 3),
-                        fmt(r.tAmbC, 2),
-                        fmt(r.u95C, 2),
-                        fmt(r.tBattC, 2),
-                        fmt(r.pSelfW, 2),
-                        r.battStability,
-                        fmt(r.carrierHz, 1),
-                        fmt(r.beatHz, 2),
-                        fmt(r.fmcwAbsTC, 2),
-                        fmt(r.snrDb, 1),
-                        fmt(r.imuVar, 5),
-                        r.confidence.toString(),
-                        r.motionRegime,
-                        r.acousticStatus,
-                        r.micMode,
-                        r.chirpBand,
-                        r.windDetected.toString(),
-                        r.acousticActive.toString(),
-                        r.hwThermActive.toString(),
-                        r.multipathDetected.toString(),
-                        r.sensorConflict.toString(),
-                        fmt(r.acousticDeltaC, 3),
-                        fmt(r.acousticSigmaC, 3),
-                        fmt(r.pathLengthM, 4),
-                        r.absEchoBlocked.toString()
-                    ).joinToString(",")
-                )
-            }
-        }
-
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-        Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "MobileThermo Telemetry CSV")
-            clipData = ClipData.newRawUri("MobileThermo CSV", uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        w.appendLine("# MobileThermo Telemetry Export (Device: $model, Profile: $profileName [$profileSpec], RH: $rhSource, P: $pressSource, API ${Build.VERSION.SDK_INT})")
+        w.appendLine("timestamp_iso,elapsed_s,delta_t_c,t_amb_c,u95_c,t_batt_c,p_self_w,batt_stability,carrier_hz,beat_hz,fmcw_abs_t_c,snr_db,imu_var,confidence,motion_regime,acoustic_status,mic_mode,chirp_band,wind_detected,acoustic_active,hw_therm_active,multipath_detected,sensor_conflict,acoustic_delta_t_c,acoustic_sigma_c,path_length_m,abs_echo_blocked")
+        for (r in rows) {
+            fun fmt(v: Double, p: Int = 3) = if (v.isFinite()) String.format(Locale.US, "%.${p}f", v) else ""
+            w.appendLine(
+                listOf(
+                    r.timestampIso,
+                    fmt(r.elapsedSec, 2),
+                    fmt(r.deltaTC, 3),
+                    fmt(r.tAmbC, 2),
+                    fmt(r.u95C, 2),
+                    fmt(r.tBattC, 2),
+                    fmt(r.pSelfW, 2),
+                    r.battStability,
+                    fmt(r.carrierHz, 1),
+                    fmt(r.beatHz, 2),
+                    fmt(r.fmcwAbsTC, 2),
+                    fmt(r.snrDb, 1),
+                    fmt(r.imuVar, 5),
+                    r.confidence.toString(),
+                    r.motionRegime,
+                    r.acousticStatus,
+                    r.micMode,
+                    r.chirpBand,
+                    r.windDetected.toString(),
+                    r.acousticActive.toString(),
+                    r.hwThermActive.toString(),
+                    r.multipathDetected.toString(),
+                    r.sensorConflict.toString(),
+                    fmt(r.acousticDeltaC, 3),
+                    fmt(r.acousticSigmaC, 3),
+                    fmt(r.pathLengthM, 4),
+                    r.absEchoBlocked.toString()
+                ).joinToString(",")
+            )
         }
     }
 

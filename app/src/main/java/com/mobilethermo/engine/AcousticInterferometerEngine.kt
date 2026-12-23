@@ -190,6 +190,9 @@ class AcousticInterferometerEngine(private val context: Context) {
     private var rxThread: Thread? = null
     private var deviceCallbackRegistered = false
 
+    private val recordRequested = AtomicBoolean(false)
+    @Volatile private var recorder: UltrasonicRecorder? = null
+
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (running.get()) {
@@ -326,6 +329,23 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     fun isRunning(): Boolean = running.get()
+
+    /** Start keeping the 14-21 kHz part of the microphone signal in memory (see [UltrasonicRecorder]). */
+    fun startRecording() {
+        if (!running.get()) return
+        recorder = null
+        recordRequested.set(true)
+    }
+
+    fun stopRecording() {
+        recordRequested.set(false)
+        recorder?.finish()
+    }
+
+    fun isRecording(): Boolean = recordRequested.get() || recorder?.isFinished == false
+
+    /** The current or last recording. It is kept until the next one starts or acoustics is switched on again. */
+    fun currentRecording(): UltrasonicRecorder? = recorder
 
     fun notifyStatus(status: Status) {
         _reading.value = AcousticReading(status = status, chirpBand = activeChirpBand)
@@ -505,6 +525,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                 deviceCallbackRegistered = true
             }
 
+            recorder = null
             running.set(true)
             sweepRequested.set(!chosenStereoRx && sweepFirst)
             _reading.value = AcousticReading(
@@ -568,6 +589,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     private fun stopLocked(finalStatus: Status, fromWorker: Boolean) {
         val wasRunning = running.getAndSet(false)
         if (fromWorker && !wasRunning) return
+        stopRecording()
 
         if (deviceCallbackRegistered) {
             runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
@@ -783,6 +805,10 @@ class AcousticInterferometerEngine(private val context: Context) {
                     ReadAction.OK -> consecutiveZeroReads = 0
                 }
                 if (!running.get()) return
+                if (recordRequested.compareAndSet(true, false)) {
+                    recorder = UltrasonicRecorder(sampleRateHz, channels = if (isStereoStream) 2 else 1)
+                }
+                recorder?.push(rawBuf, readCount)
 
                 val effPathM = effectivePathLengthM()
                 val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)

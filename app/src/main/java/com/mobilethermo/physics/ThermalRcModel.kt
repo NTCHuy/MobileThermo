@@ -11,13 +11,72 @@ enum class DeviceMotionRegime { STATIONARY_FLAT, HELD_IN_HAND, IN_MOTION }
 enum class BatteryStability { OFF, SETTLING, LOCKED }
 
 /**
+ * Decides whether a battery-temperature broadcast can be believed. The value Android hands out at registration
+ * is the last one it broadcast, which can be hours old (a Redmi Note 13 gave 35.8 C, then 26.3 C half a second
+ * later). A battery cannot change that fast, so the older value was wrong and everything built on it must restart.
+ */
+class BatteryReadingGuard {
+    enum class Verdict {
+        ACCEPT,
+
+        /** Accept this reading, but discard every estimate derived from earlier ones. */
+        RESTART,
+
+        /** Implausible jump away from good readings: keep the previous value until a second reading confirms it. */
+        HOLD
+    }
+
+    private var lastC = Double.NaN
+    private var lastSec = Double.NaN
+    private var provisional = true
+    private var candidateC = Double.NaN
+
+    fun reset() {
+        lastC = Double.NaN
+        lastSec = Double.NaN
+        provisional = true
+        candidateC = Double.NaN
+    }
+
+    /** [isCached] marks the stored value Android returns at registration rather than a new measurement. */
+    fun check(elapsedSec: Double, tempC: Double, isCached: Boolean): Verdict {
+        if (!tempC.isFinite()) return Verdict.HOLD
+        if (lastC.isNaN()) return accept(elapsedSec, tempC, isCached, Verdict.ACCEPT)
+        val dt = (elapsedSec - lastSec).coerceIn(0.0, 600.0)
+        val allowed = if (provisional) 0.7 + 0.02 * dt else 1.5 + 0.05 * dt
+        return when {
+            abs(tempC - lastC) <= allowed ->
+                if (isCached) Verdict.ACCEPT else accept(elapsedSec, tempC, false, Verdict.ACCEPT)
+            isCached -> Verdict.HOLD
+            provisional || abs(tempC - candidateC) <= 1.5 -> accept(elapsedSec, tempC, false, Verdict.RESTART)
+            else -> {
+                candidateC = tempC
+                Verdict.HOLD
+            }
+        }
+    }
+
+    private fun accept(elapsedSec: Double, tempC: Double, isCached: Boolean, verdict: Verdict): Verdict {
+        lastC = tempC
+        lastSec = elapsedSec
+        provisional = isCached
+        candidateC = Double.NaN
+        return verdict
+    }
+}
+
+/**
  * Pure-Kotlin sliding-window OLS slope tracker determining when T_batt has thermally flattened
  * while discharging and stationary (SETTLE -> LOCKED) so the user knows at a glance when the
  * battery Thermal-RC baseline is equilibrated and trustworthy.
+ *
+ * Phones refresh the battery temperature only every 10-60 s and repeat the old value in between. Only real
+ * updates are fitted, otherwise the wait between two updates looks like a perfectly flat temperature.
  */
 class BatteryEquilibriumTracker(
-    private val windowSec: Double = 60.0,
-    private val minSpanSec: Double = 20.0,
+    private val windowSec: Double = 240.0,
+    private val minSpanSec: Double = 110.0,
+    private val minUpdates: Int = 3,
     private val lockSlopeMaxCPerSec: Double = 0.0025, // <= 0.15 C/min
     private val unlockSlopeCPerSec: Double = 0.0040,  // > 0.24 C/min breaks lock
     private val flatDwellSec: Double = 10.0
@@ -27,24 +86,36 @@ class BatteryEquilibriumTracker(
         val slopeCPerSec: Double
     )
 
-    private val capacity = 160
+    private companion object {
+        const val MIN_SAMPLE_GAP_SEC = 5.0
+        // Android stays silent when nothing changed, so after this long the held value counts as confirmed
+        const val SILENCE_IS_UPDATE_SEC = 120.0
+    }
+
+    private val capacity = 64
     private val times = DoubleArray(capacity)
     private val temps = DoubleArray(capacity)
     private var head = 0
     private var count = 0
     private var locked = false
     private var flatSinceSec = Double.NaN
+    private var lastSeq = Long.MIN_VALUE
+    private var lastTickSec = Double.NaN
 
     fun reset() {
         head = 0
         count = 0
         locked = false
         flatSinceSec = Double.NaN
+        lastSeq = Long.MIN_VALUE
+        lastTickSec = Double.NaN
     }
 
+    /** [updateSeq] increases with every battery broadcast; repeated calls with the same value add nothing. */
     fun update(
         elapsedSec: Double,
         tbC: Double,
+        updateSeq: Long,
         isDischarging: Boolean,
         isStillFlat: Boolean,
         isAdpfThrottled: Boolean
@@ -54,32 +125,29 @@ class BatteryEquilibriumTracker(
             flatSinceSec = Double.NaN
             return StabilityResult(BatteryStability.SETTLING, Double.NaN)
         }
-        if (count > 0) {
-            val newestIdx = (head + count - 1) % capacity
-            if (elapsedSec < times[newestIdx]) {
-                reset()
+        if (elapsedSec < lastTickSec) reset()
+        lastTickSec = elapsedSec
+
+        val sinceLast = if (count > 0) elapsedSec - times[(head + count - 1) % capacity] else Double.POSITIVE_INFINITY
+        val isNewUpdate = updateSeq != lastSeq && sinceLast >= MIN_SAMPLE_GAP_SEC
+        if (isNewUpdate || sinceLast >= SILENCE_IS_UPDATE_SEC) {
+            lastSeq = updateSeq
+            val writeIdx = (head + count) % capacity
+            if (count == capacity) {
+                head = (head + 1) % capacity
+            } else {
+                count++
+            }
+            times[writeIdx] = elapsedSec
+            temps[writeIdx] = tbC
+            while (count > minUpdates && times[head] < elapsedSec - windowSec) {
+                head = (head + 1) % capacity
+                count--
             }
         }
 
-        // Append into ring buffer
-        val writeIdx = (head + count) % capacity
-        if (count == capacity) {
-            head = (head + 1) % capacity
-        } else {
-            count++
-        }
-        times[writeIdx] = elapsedSec
-        temps[writeIdx] = tbC
-
-        // Evict samples older than windowSec
-        val cutoff = elapsedSec - windowSec
-        while (count > 2 && times[head] < cutoff) {
-            head = (head + 1) % capacity
-            count--
-        }
-
         val oldestT = times[head]
-        val span = elapsedSec - oldestT
+        val span = times[(head + count - 1) % capacity] - oldestT
         val slope = computeOlsSlope(oldestT)
 
         if (!isDischarging || !isStillFlat || isAdpfThrottled) {
@@ -88,7 +156,7 @@ class BatteryEquilibriumTracker(
             return StabilityResult(BatteryStability.SETTLING, slope)
         }
 
-        if (span >= minSpanSec && count >= 6 && slope.isFinite()) {
+        if (span >= minSpanSec && count >= minUpdates && slope.isFinite()) {
             val absSlope = abs(slope)
             if (!locked) {
                 if (absSlope <= lockSlopeMaxCPerSec) {
@@ -114,7 +182,7 @@ class BatteryEquilibriumTracker(
     }
 
     private fun computeOlsSlope(t0: Double): Double {
-        if (count < 4) return Double.NaN
+        if (count < 3) return Double.NaN
         var sumT = 0.0
         var sumY = 0.0
         var sumTT = 0.0
@@ -214,8 +282,13 @@ class ThermalRcKalmanEstimator(
     private var p11 = 9.0
     private var lastTbMeas = Double.NaN
 
+    private var seedElapsedSec = 0.0
+    private val seedPowerW = ArrayList<Double>(SEED_MAX_SAMPLES)
+
     private companion object {
         const val TRACKED_WALK_SCALE = 0.02
+        const val SEED_WINDOW_SEC = 3.0
+        const val SEED_MAX_SAMPLES = 16
     }
 
     fun configureThermalParameters(rThKPerW: Double, tauSec: Double) {
@@ -233,6 +306,8 @@ class ThermalRcKalmanEstimator(
         p01 = 0.0
         p11 = 9.0
         lastTbMeas = Double.NaN
+        seedElapsedSec = 0.0
+        seedPowerW.clear()
     }
 
     /**
@@ -267,15 +342,21 @@ class ThermalRcKalmanEstimator(
             DeviceMotionRegime.IN_MOTION -> nominalTauSec * 0.80
         }
 
-        if (tbEstC.isNaN()) {
+        // The starting guess assumes the battery is in balance with its own heat. Launching the app causes a
+        // short power spike, so use the median power of the first seconds instead of one sample.
+        val isFirst = tbEstC.isNaN()
+        if (isFirst || (seedElapsedSec + dt <= SEED_WINDOW_SEC && seedPowerW.size < SEED_MAX_SAMPLES)) {
+            if (!isFirst) seedElapsedSec += dt
+            seedPowerW.add(pSafe)
+            val typicalPowerW = seedPowerW.sorted().let { 0.5 * (it[(it.size - 1) / 2] + it[it.size / 2]) }
             tbEstC = tbMeasC
             // Bound initial steady-state subtraction so cold-start during fast charging cannot underflow T_amb
             val maxInitOffset = if (isCharging) 6.0 else 10.0
-            tAmbEstC = tbMeasC - (rTh * pSafe).coerceIn(0.0, maxInitOffset)
+            tAmbEstC = tbMeasC - (rTh * typicalPowerW).coerceIn(0.0, maxInitOffset)
             lastTbMeas = tbMeasC
             p00 = 0.25
             p01 = 0.05
-            p11 = if (isCharging) 9.0 else 4.0
+            p11 = if (isCharging) 9.0 else 6.25
             varianceAmbC2 = p11
             return tAmbEstC
         }
@@ -369,10 +450,27 @@ class SensorFusionFilter {
     private var acousticOnlyVarC2 = 0.04
     private var ambAtDropoutC = Double.NaN
 
+    // How far the ambient may really have moved since the zero without being measured (C^2)
+    private var unseenChangeVarC2 = 0.0
+    private var unseenAtDropoutC2 = 0.0
+
     private companion object {
+        const val RC_SETTLED_VAR_C2 = 1.0 // battery-model variance after roughly 15 minutes
+        const val UNSEEN_CHANGE_C2_PER_SEC = 0.002 // about 1.1 K in 10 minutes without acoustics
         const val WIND_SIGMA_C = 1.20 // ~0.7 m/s of airflow along the acoustic path
         const val DRIFT_FREE_WALK_C2_PER_SEC = 1e-5
         const val PATH_GAIN_REL_SIGMA = 0.10 // uncalibrated mic spacing scales every deltaT
+    }
+
+    /**
+     * Pull the absolute estimate towards [targetC]. The gap has two possible causes: the ambient really moved since
+     * the zero, or the starting level was wrong. Each gets a share of the correction in proportion to its variance,
+     * so learning the correct starting level does not show up as a temperature change.
+     */
+    private fun correctLevel(gain: Double, targetC: Double, changeVarC2: Double, levelVarC2: Double) {
+        val correction = gain * (targetC - fusedAmbC)
+        fusedAmbC += correction
+        baselineAmbC += correction * (levelVarC2 / (levelVarC2 + changeVarC2).coerceAtLeast(1e-9))
     }
 
     private fun gainVarC2(deltaC: Double): Double =
@@ -395,6 +493,8 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        unseenChangeVarC2 = 0.0
+        unseenAtDropoutC2 = 0.0
     }
 
     /** Zero the relative deltaT baseline at the current fused ambient estimate. */
@@ -405,6 +505,8 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        unseenChangeVarC2 = 0.0
+        unseenAtDropoutC2 = 0.0
     }
 
     /** Anchor absolute ambient estimate to a user-provided reference thermometer reading. */
@@ -419,6 +521,8 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        unseenChangeVarC2 = 0.0
+        unseenAtDropoutC2 = 0.0
     }
 
     fun update(
@@ -600,28 +704,40 @@ class SensorFusionFilter {
             if (!wasAcousticActive && driftFree && acousticStepSpansGap && ambAtDropoutC.isFinite()) {
                 // The gap step already contains whatever the battery channel inferred meanwhile
                 fusedAmbC = ambAtDropoutC
+                unseenChangeVarC2 = unseenAtDropoutC2
             }
             fusedAmbC += acousticStep(acousticDeltaStepC, driftFree, acousticStepSpansGap)
             if (driftFree) {
                 pAmb += DRIFT_FREE_WALK_C2_PER_SEC * dt
+                unseenChangeVarC2 += DRIFT_FREE_WALK_C2_PER_SEC * dt
             } else {
                 val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
                 val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
                 pAmb += (0.002 * dt) + acousticNoiseVar
+                unseenChangeVarC2 += (0.002 * dt) + acousticNoiseVar
             }
             ambAtDropoutC = Double.NaN
         } else {
-            if (wasAcousticActive) ambAtDropoutC = fusedAmbC
+            if (wasAcousticActive) {
+                ambAtDropoutC = fusedAmbC
+                unseenAtDropoutC2 = unseenChangeVarC2
+            }
+            unseenChangeVarC2 += UNSEEN_CHANGE_C2_PER_SEC * dt
             // Smooth process-noise growth proportional to (1 - acousticBlend)
             pAmb += (0.002 + 0.013 * (1.0 - acousticBlend)) * dt
         }
         wasAcousticActive = acousticUsable
+        val changeVarC2 = unseenChangeVarC2 + if (acousticUsable && driftFree) {
+            acousticSigmaC * acousticSigmaC + gainVarC2(fusedAmbC - baselineAmbC)
+        } else {
+            0.0
+        }
 
         // 2. Direct calibrated FMCW absolute acoustic T_amb update (gated against multipath, rails, RC & prior)
         if (acAbsValid) {
             val rAcAbs = baseAcVar * (2.5 / dt).coerceAtLeast(1.0)
             val k = pAmb / (pAmb + rAcAbs)
-            fusedAmbC += k * (acousticAbsoluteC - fusedAmbC)
+            correctLevel(k, acousticAbsoluteC, changeVarC2, baseAcVar)
             val absFloor = baseAcVar.coerceIn(0.25, 0.64)
             pAmb = ((1.0 - k) * pAmb).coerceAtLeast(absFloor)
         }
@@ -630,7 +746,9 @@ class SensorFusionFilter {
         if (rcValid) {
             val corrScale = (10.0 / dt).coerceAtLeast(1.0)
             val rcDivergence = if (fusedAmbC.isFinite()) abs(fusedAmbC - rcAmbientC) else 0.0
-            val baseTrust = 1.0 + 5.0 * acousticBlend
+            // Drift-free acoustics already told the battery model about every change, so its level can be followed
+            // directly. Mono phase does not, and needs protection from the lagging battery.
+            val baseTrust = if (driftFree) 1.0 else 1.0 + 5.0 * acousticBlend
             val acousticTrustScale = when {
                 acAbsValid -> 12.0
                 rcDivergence > 4.0 -> {
@@ -641,12 +759,16 @@ class SensorFusionFilter {
             }
             val effectiveR = rRcSafe * corrScale * acousticTrustScale
             val k = pAmb / (pAmb + effectiveR)
-            fusedAmbC += k * (rcAmbientC - fusedAmbC)
+            // Without acoustics the battery is the only witness of a real change, so once its model has settled every
+            // further correction counts as one.
+            val levelVarC2 = if (acousticUsable && driftFree) rRcSafe else (rRcSafe - RC_SETTLED_VAR_C2).coerceAtLeast(0.0)
+            correctLevel(k, rcAmbientC, changeVarC2, levelVarC2)
             val anchorFresh = referenceAnchored && rcDivergence <= 2.5
             val rcFloor = when {
                 acAbsValid -> 0.25
                 anchorFresh -> 0.25
-                else -> 0.49
+                hwValid -> 0.49
+                else -> rRcSafe // nothing else knows the level, so it cannot be better known than this
             }
             pAmb = ((1.0 - k) * pAmb).coerceAtLeast(rcFloor)
         }
