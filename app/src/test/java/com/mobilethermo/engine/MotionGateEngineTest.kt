@@ -27,4 +27,18 @@ class MotionGateEngineTest {
         assertTrue("Gyro norm must be NaN before IMU samples arrive", initial.gyroNormRadS.isNaN())
         engine.stop()
     }
+
+    @Test
+    fun motionGate_stopResetsReadingToFailClosed() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = MotionGateEngine(context)
+        engine.start()
+        engine.stop()
+        val stopped = engine.reading.value
+        assertFalse("Gate must stay closed after stop()", stopped.isAcousticGateOpen)
+        assertEquals(DeviceMotionRegime.IN_MOTION, stopped.regime)
+        assertTrue("Variance must be NaN after stop()", stopped.accelVarianceM2S4.isNaN())
+        assertTrue("Gyro norm must be NaN after stop()", stopped.gyroNormRadS.isNaN())
+        assertTrue("Tilt must be NaN after stop()", stopped.tiltDegrees.isNaN())
+    }
 }

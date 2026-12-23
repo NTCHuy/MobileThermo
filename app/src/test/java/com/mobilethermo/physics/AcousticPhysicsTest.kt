@@ -359,4 +359,27 @@ class AcousticPhysicsTest {
         assertTrue(CramerAcoustics.tempFromSpeedOfSoundAtFixedXwC(cMinXw - 0.5, xw).isNaN())
         assertTrue(CramerAcoustics.tempFromSpeedOfSoundAtFixedXwC(Double.NaN, xw).isNaN())
     }
+
+    @Test
+    fun lockInDemodulator_externalGlitchDuringUnlockedFramePersistsUntilNextLock() {
+        val demod = LockInDemodulator(sampleRateHz = fs, carrierHz = fc)
+        var samplePos = 0L
+        val basePhase = 0.25
+        repeat(10) {
+            demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+            samplePos += blockN
+        }
+        demod.zeroBaseline()
+        demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+        samplePos += blockN
+
+        // Underrun occurs while signal drops out (unlocked frame)
+        demod.markExternalGlitch()
+        demod.processBlock(DoubleArray(blockN))
+        samplePos += blockN
+
+        // Next locked frame arrives with a permanent phase offset; preserved flag must re-anchor with zero step
+        val reanchored = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 1.1, amp = 0.5))
+        assertEquals(0.0, reanchored.deltaPhaseFromZeroRad, 0.05)
+    }
 }

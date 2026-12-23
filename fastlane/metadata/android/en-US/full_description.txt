@@ -2,5 +2,5 @@ MobileThermo is an open-source precision acoustic and thermal physics instrument
 
 - Offline-first with zero telemetry (optional read-only HTTPS sync for the phone hardware catalog)
 - Real-time ΔT, ambient estimate with 95% uncertainty bounds, and confidence score
-- Live dual-trace Compose oscilloscope and RFC 4180 CSV export
+- Live dual-trace Compose oscilloscope and structured CSV export with sensor provenance
 - Honest physics with zero fabricated readings

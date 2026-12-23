@@ -47,6 +47,16 @@ data class WaveformPoint(
 
 private val GRID_FRACTIONS = floatArrayOf(0.25f, 0.5f, 0.75f)
 
+private data class WaveformStats(
+    val visible: List<WaveformPoint>,
+    val startTs: Long,
+    val latestTs: Long,
+    val maxAbs: Double,
+    val snrMin: Double,
+    val snrMax: Double,
+    val hasSnr: Boolean
+)
+
 @Composable
 fun DualTraceWaveformCard(
     samples: List<WaveformPoint>,
@@ -85,16 +95,24 @@ fun DualTraceWaveformCard(
                 }
             }
         }
-        Triple(visible, Triple(startTs, latestTs, maxAbs), Pair(snrMin, snrMax))
+        WaveformStats(
+            visible = visible,
+            startTs = startTs,
+            latestTs = latestTs,
+            maxAbs = maxAbs,
+            snrMin = snrMin,
+            snrMax = snrMax,
+            hasSnr = hasSnr
+        )
     }
 
-    val visible = stats.first
-    val startTs = stats.second.first
-    val latestTs = stats.second.second
-    val maxAbs = stats.second.third
-    val snrMin = stats.third.first
-    val snrMax = stats.third.second
-    val hasSnr = remember(visible) { visible.any { it.snrDb?.isFinite() == true } }
+    val visible = stats.visible
+    val startTs = stats.startTs
+    val latestTs = stats.latestTs
+    val maxAbs = stats.maxAbs
+    val snrMin = stats.snrMin
+    val snrMax = stats.snrMax
+    val hasSnr = stats.hasSnr
 
     val deltaPath = remember { Path() }
     val fillPath = remember { Path() }

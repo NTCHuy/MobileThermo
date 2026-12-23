@@ -166,6 +166,9 @@ class FmcwChirpProcessor(
         private const val MAX_PEAK_AMP_REL_JUMP = 0.40
         private const val PEAK_AMP_EMA_ALPHA = 0.15
         private const val PERSISTENT_GLITCH_REANCHOR_FRAMES = 5
+        // Conservative WIDE cross-channel multipath thresholds: a close +3 cm far echo (+20.5 Hz)
+        // and a strong near-mic chassis leak "brother" (+21.8 Hz for 3.2 cm spacing) overlap in
+        // s_L * conj(s_R), so flagging both prevents biased uncalibrated absoluteTempC estimates.
         private const val WIDE_MULTIPATH_SPLIT_HZ = 1.50
         private const val WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65
         private const val WIDE_MULTIPATH_MAINLOBE_RES = 0.105
@@ -801,9 +804,9 @@ class FmcwChirpProcessor(
 
         // 9. Midpoint isolated air-borne peak phase tracking (cancels 0 Hz structure-borne leakage
         //    and distant multipath while providing <0.05 K relative deltaT resolution!)
-        val extGlitch = externalGlitchFlag.getAndSet(false)
         val targetZeroGen = pendingZeroGen.get()
         if (isLocked) {
+            val extGlitch = externalGlitchFlag.getAndSet(false)
             val curPeakAmp = hypot(activeCurRe[peakIdx], activeCurIm[peakIdx])
             val ampJump = !extGlitch && peakAmpEmaInit && peakAmpEma > 1e-9 &&
                 (abs(curPeakAmp - peakAmpEma) / peakAmpEma) > MAX_PEAK_AMP_REL_JUMP

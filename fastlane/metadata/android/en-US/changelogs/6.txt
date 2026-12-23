@@ -1,0 +1,6 @@
+v1.0.5 release:
+- Guard AcousticInterferometerEngine against queued startAsync() calls after release() and reset rampGain on mid-block waveform swaps to eliminate switch clicks
+- Isolate CAL d attempts with monotonic IDs, eliminate AC OFF flicker during async stop, add 24 h TTL to persisted rcBiasC, and harden CSV metadata formula stripping
+- Preserve AudioTrack underrun glitch flags across unlocked frames until re-lock in FMCW and mono CW lock-in demodulators; document conservative WIDE multipath trade-off
+- Disambiguate cold-start microamp draws using BATTERY_PROPERTY_CURRENT_AVERAGE, fail closed on MotionGateEngine.stop(), and restrict GitHub catalog redirects to raw/objects.githubusercontent.com
+- Extract tested temp-input/sign-toggle helpers, clean up WaveformCanvas stats scan, add scripts/verify_repo_consistency.py, pin CI GitHub Actions to commit SHAs, enforce lintVitalRelease and strict PDF checks, and expand tests to 69

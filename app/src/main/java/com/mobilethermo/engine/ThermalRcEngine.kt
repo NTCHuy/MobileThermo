@@ -34,6 +34,17 @@ import kotlin.math.abs
  */
 class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
+    companion object {
+        internal const val MICRO_AMP_THRESHOLD = 4_500L
+
+        internal fun shouldLatchMicroAmps(rawCurrent: Long, avgCurrent: Long = Int.MIN_VALUE.toLong()): Boolean {
+            val nowValid = rawCurrent != Int.MIN_VALUE.toLong() && rawCurrent != Long.MIN_VALUE
+            val avgValid = avgCurrent != Int.MIN_VALUE.toLong() && avgCurrent != Long.MIN_VALUE
+            return (nowValid && abs(rawCurrent) >= MICRO_AMP_THRESHOLD) ||
+                (avgValid && abs(avgCurrent) >= MICRO_AMP_THRESHOLD)
+        }
+    }
+
     data class ThermalReading(
         val batteryTempC: Double = Double.NaN,
         val rcAmbientEstimateC: Double = Double.NaN,
@@ -171,6 +182,13 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val rawCurrent = runCatching {
             batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW).toLong()
         }.getOrDefault(Int.MIN_VALUE.toLong())
+        val avgCurrent = if (sessionForceMicroAmps != true) {
+            runCatching {
+                batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE).toLong()
+            }.getOrDefault(Int.MIN_VALUE.toLong())
+        } else {
+            Int.MIN_VALUE.toLong()
+        }
 
         val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { powerManager.currentThermalStatus }.getOrDefault(0)
@@ -210,7 +228,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             }
             lastSampleElapsedMs = nowMs
 
-            if (rawCurrent != Int.MIN_VALUE.toLong() && rawCurrent != Long.MIN_VALUE && abs(rawCurrent) >= 4_500L) {
+            if (shouldLatchMicroAmps(rawCurrent, avgCurrent)) {
                 sessionForceMicroAmps = true
             }
             val normCur = BatteryCurrentNormalizer.normalizeToDischargeMa(

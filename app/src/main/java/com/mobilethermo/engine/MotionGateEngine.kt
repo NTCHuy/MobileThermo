@@ -80,6 +80,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     fun stop() {
         sensorManager.unregisterListener(this)
         resetInternalState()
+        _reading.value = MotionReading(sensorsAvailable = hasMotionSensor)
     }
 
     private fun resetInternalState() {
