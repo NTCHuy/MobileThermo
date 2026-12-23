@@ -54,6 +54,12 @@ class BatteryEquilibriumTracker(
             flatSinceSec = Double.NaN
             return StabilityResult(BatteryStability.SETTLING, Double.NaN)
         }
+        if (count > 0) {
+            val newestIdx = (head + count - 1) % capacity
+            if (elapsedSec < times[newestIdx]) {
+                reset()
+            }
+        }
 
         // Append into ring buffer
         val writeIdx = (head + count) % capacity
@@ -575,17 +581,22 @@ class SensorFusionFilter {
         if (rcValid) {
             val corrScale = (10.0 / dt).coerceAtLeast(1.0)
             val rcDivergence = if (fusedAmbC.isFinite()) abs(fusedAmbC - rcAmbientC) else 0.0
+            val baseTrust = 1.0 + 5.0 * acousticBlend
             val acousticTrustScale = when {
                 acAbsValid -> 12.0
-                rcDivergence > 4.0 -> 2.0
-                else -> 1.0 + 5.0 * acousticBlend
+                rcDivergence > 4.0 -> {
+                    val decay = ((rcDivergence - 4.0) / 4.0).coerceIn(0.0, 1.0)
+                    baseTrust + decay * (2.0 - baseTrust)
+                }
+                else -> baseTrust
             }
             val effectiveR = rRcSafe * corrScale * acousticTrustScale
             val k = pAmb / (pAmb + effectiveR)
             fusedAmbC += k * (rcAmbientC - fusedAmbC)
+            val anchorFresh = referenceAnchored && rcDivergence <= 2.5
             val rcFloor = when {
                 acAbsValid -> 0.25
-                referenceAnchored -> 0.25
+                anchorFresh -> 0.25
                 else -> 0.49
             }
             pAmb = ((1.0 - k) * pAmb).coerceAtLeast(rcFloor)
@@ -636,7 +647,8 @@ class SensorFusionFilter {
         var conf = (100.0 - u95 * 14.0).toInt()
         if (acousticUsable) conf += if (acAbsValid) 16 else if (isDualMicDifferential) 14 else 10
         if (hwValid) conf += 10
-        if (referenceAnchored) conf += 6
+        val rcDrift = if (rcValid && fusedAmbC.isFinite()) abs(fusedAmbC - rcAmbientC) else 0.0
+        if (referenceAnchored && rcDrift <= 2.5) conf += 6
         if (isCharging && !acAbsValid) conf -= 18
         if (motionRegime != DeviceMotionRegime.STATIONARY_FLAT) conf -= 15
         if (windDetected) conf -= 20

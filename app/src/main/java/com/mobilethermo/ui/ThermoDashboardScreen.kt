@@ -48,6 +48,8 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -182,7 +184,10 @@ fun ThermoDashboardScreen(
         pendingRefTemp = null
         if (granted) {
             when {
-                refVal != null -> onApplyReferenceTemp(refVal)
+                refVal != null -> {
+                    val unitVal = if (state.unit == TemperatureUnit.CELSIUS) refVal else refVal * 9.0 / 5.0 + 32.0
+                    onApplyReferenceTemp(unitVal)
+                }
                 wasSweep -> onSweep()
                 else -> onAcousticToggle(true)
             }
@@ -203,8 +208,9 @@ fun ThermoDashboardScreen(
         if (granted) {
             onApplyReferenceTemp(refVal)
         } else {
+            val refC = if (state.unit == TemperatureUnit.CELSIUS) refVal else (refVal - 32.0) * 5.0 / 9.0
             pendingSweep = null
-            pendingRefTemp = refVal
+            pendingRefTemp = refC
             permLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -318,7 +324,6 @@ fun ThermoDashboardScreen(
             state = state,
             onApplyRefTemp = { refVal ->
                 requestOrApplyRefTemp(refVal)
-                showCalDialog = false
             },
             onApplyRefAnchor = { refVal ->
                 onApplyReferenceAnchor(refVal)
@@ -684,7 +689,7 @@ private fun CalibrationDialog(
     onClear: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var refInput by rememberSaveable {
+    var refInput by rememberSaveable(state.unit, state.referenceTempC) {
         mutableStateOf(
             if (state.referenceTempC.isFinite()) state.unit.formatAbsolute(state.referenceTempC) else ""
         )
@@ -740,22 +745,22 @@ private fun CalibrationDialog(
                 }
             }
 
-            if (state.calibrationFailed && !state.calibrationMessage.isNullOrBlank()) {
+            if (state.calibrationFailed) {
+                val errText = state.calibrationMessage?.takeIf { it.isNotBlank() } ?: "CALIBRATION FAILED · RETRY"
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
                         .background(ThermoColors.WarmingCoral.copy(alpha = 0.12f))
                         .border(1.dp, ThermoColors.WarmingCoral.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = state.calibrationMessage,
+                        text = errText,
                         style = ThermoTypography.Pill,
-                        color = ThermoColors.WarmingCoral,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        color = ThermoColors.WarmingCoral
                     )
                 }
             }
@@ -886,20 +891,21 @@ private fun CalibrationDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val canStart = refValid && !state.isCalibrating
                 ActionButton(
                     label = "SET REF",
                     contentDesc = "Set reference temperature anchor and turn battery estimate off",
-                    accent = if (refValid) ThermoColors.CoolingCyan else null,
-                    enabled = refValid,
-                    onClick = { if (refValid) onApplyRefAnchor(parsedRef) },
+                    accent = if (canStart) ThermoColors.CoolingCyan else null,
+                    enabled = canStart,
+                    onClick = { if (canStart) onApplyRefAnchor(parsedRef) },
                     modifier = Modifier.weight(1f)
                 )
                 ActionButton(
                     label = "CAL d",
                     contentDesc = "Run 12 second wideband distance calibration and turn battery estimate off",
-                    accent = if (refValid) ThermoColors.ActiveEmerald else null,
-                    enabled = refValid,
-                    onClick = { if (refValid) onApplyRefTemp(parsedRef) },
+                    accent = if (canStart) ThermoColors.ActiveEmerald else null,
+                    enabled = canStart,
+                    onClick = { if (canStart) onApplyRefTemp(parsedRef) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1055,6 +1061,7 @@ private fun MetricStrip2x2(state: ThermoUiState) {
         AcousticInterferometerEngine.Status.HEADPHONES_BLOCKED -> "HP LOCK" to ThermoColors.WarmingAmber
         AcousticInterferometerEngine.Status.PERMISSION_DENIED -> "NO MIC" to ThermoColors.WarmingCoral
         AcousticInterferometerEngine.Status.MUTED -> "MUTED" to ThermoColors.WarmingAmber
+        AcousticInterferometerEngine.Status.AUDIO_FOCUS_DENIED -> "BUSY" to ThermoColors.WarmingAmber
         AcousticInterferometerEngine.Status.ERROR -> "ERR" to ThermoColors.WarmingCoral
         AcousticInterferometerEngine.Status.SWEEPING -> "SWEEP" to ThermoColors.CoolingCyan
         AcousticInterferometerEngine.Status.SETTLING -> "SETTLE" to ThermoColors.WarmingAmber
@@ -1359,10 +1366,11 @@ private fun DeviceProfileDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(ThermoColors.Background)
                     .border(1.dp, ThermoColors.Border, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {

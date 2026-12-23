@@ -7,6 +7,7 @@
 }
 
 -keep class androidx.core.content.FileProvider { *; }
+-keepclassmembers enum com.mobilethermo.physics.ChirpBand { *; }
 
 -assumenosideeffects class android.util.Log {
     public static int v(...);

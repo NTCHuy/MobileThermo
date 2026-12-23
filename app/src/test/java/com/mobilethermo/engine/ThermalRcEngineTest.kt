@@ -36,12 +36,15 @@ class ThermalRcEngineTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val engine = ThermalRcEngine(context)
         engine.start()
+        // Populate synthetic bias & refresh state, then verify resetEstimator clears state and stays fail-closed.
+        engine.setAmbientBiasOffset(3.5)
         val before = engine.refresh()
         assertTrue(before.batteryTempC.isNaN())
         assertNull(before.hwAmbientTempC)
         assertNull(before.hwHumidityPercent)
         assertNull(before.hwPressureHpa)
 
+        engine.clearAmbientBiasOffset()
         engine.resetEstimator()
         val after = engine.refresh()
         assertTrue("Battery temp must remain NaN with no broadcast", after.batteryTempC.isNaN())

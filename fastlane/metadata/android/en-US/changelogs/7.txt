@@ -1,0 +1,5 @@
+v1.0.6 release:
+- More accurate WIDE temperature when sound leaks through the phone body
+- Please run CAL d again: old distance calibrations are no longer used
+- No more false ΔT jump when the far mic is re-detected
+- Fixes for audio-busy status, mic start/stop, and phone model matching

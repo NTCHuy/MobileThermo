@@ -5,7 +5,10 @@ import com.mobilethermo.BuildConfig
 import com.mobilethermo.physics.DeviceHardwareCatalog
 import com.mobilethermo.physics.DeviceHardwareProfile
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -57,6 +60,8 @@ class PhoneCatalogRepository(private val context: Context) {
     private val cacheFile: File
         get() = File(context.filesDir, CACHE_FILENAME)
 
+    private val syncMutex = Mutex()
+
     private val metaPrefs by lazy {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
@@ -94,85 +99,118 @@ class PhoneCatalogRepository(private val context: Context) {
         urlString: String = GITHUB_CATALOG_URL,
         force: Boolean = false
     ): Result<List<DeviceHardwareProfile>> = withContext(Dispatchers.IO) {
-        if (!force && isCacheFresh()) {
-            return@withContext Result.success(loadCachedCatalog())
-        }
-
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL(urlString)
-            if (!url.protocol.equals("https", ignoreCase = true)) {
-                return@withContext Result.failure(IllegalArgumentException("HTTPS required"))
+        syncMutex.withLock {
+            if (!force && isCacheFresh()) {
+                return@withLock Result.success(loadCachedCatalog())
             }
-            val savedEtag = if (hasCachedRemoteCatalog()) metaPrefs.getString(KEY_ETAG, null) else null
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "MobileThermo-Android/${BuildConfig.VERSION_NAME}")
-                if (!savedEtag.isNullOrBlank()) {
-                    setRequestProperty("If-None-Match", savedEtag)
+
+            var conn: HttpURLConnection? = null
+            try {
+                var currentUrl = URL(urlString)
+                if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
+                    return@withLock Result.failure(IllegalArgumentException("HTTPS required"))
                 }
-            }
-            val code = conn.responseCode
-            val redirectError = validateRedirectTarget(urlString, conn.url)
-            if (redirectError != null) {
-                return@withContext Result.failure(IOException(redirectError))
-            }
-            if (code == HttpURLConnection.HTTP_NOT_MODIFIED && hasCachedRemoteCatalog()) {
-                metaPrefs.edit().putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis()).apply()
-                return@withContext Result.success(loadCachedCatalog())
-            }
-            if (code !in 200..299) {
-                return@withContext Result.failure(IOException("HTTP $code"))
-            }
-
-            val rawJson = conn.inputStream.use { input ->
-                val buf = ByteArray(16 * 1024)
-                val out = ByteArrayOutputStream()
-                var total = 0
+                val savedEtag = if (hasCachedRemoteCatalog()) metaPrefs.getString(KEY_ETAG, null) else null
+                var code = -1
+                var hops = 0
                 while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > MAX_RESPONSE_BYTES) {
-                        throw IOException("Catalog exceeds maximum allowed size")
+                    conn?.disconnect()
+                    conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = CONNECT_TIMEOUT_MS
+                        readTimeout = READ_TIMEOUT_MS
+                        instanceFollowRedirects = false
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("User-Agent", "MobileThermo-Android/${BuildConfig.VERSION_NAME}")
+                        if (hops == 0 && !savedEtag.isNullOrBlank()) {
+                            setRequestProperty("If-None-Match", savedEtag)
+                        }
                     }
-                    out.write(buf, 0, n)
+                    code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location")
+                            ?: return@withLock Result.failure(IOException("Redirect missing Location header"))
+                        val nextUrl = URL(currentUrl, loc)
+                        val redirectError = validateRedirectTarget(urlString, nextUrl)
+                        if (redirectError != null) {
+                            return@withLock Result.failure(IOException(redirectError))
+                        }
+                        if (++hops > 5) {
+                            return@withLock Result.failure(IOException("Too many redirects"))
+                        }
+                        currentUrl = nextUrl
+                        continue
+                    }
+                    break
                 }
-                out.toString(Charsets.UTF_8.name())
-            }
-
-            val parsed = DeviceHardwareCatalog.parseCatalogJson(rawJson)
-            if (parsed.isEmpty()) {
-                return@withContext Result.failure(IOException("Empty or invalid catalog JSON"))
-            }
-
-            // Atomic cache write
-            val tmp = File(context.filesDir, "$CACHE_FILENAME.tmp")
-            tmp.writeText(rawJson, Charsets.UTF_8)
-            if (!tmp.renameTo(cacheFile)) {
-                cacheFile.writeText(rawJson, Charsets.UTF_8)
-                tmp.delete()
-            }
-
-            val etag = conn.getHeaderField("ETag")
-            metaPrefs.edit().apply {
-                putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis())
-                if (!etag.isNullOrBlank()) {
-                    putString(KEY_ETAG, etag)
-                } else {
-                    remove(KEY_ETAG)
+                val finalErr = validateRedirectTarget(urlString, conn!!.url)
+                if (finalErr != null) {
+                    return@withLock Result.failure(IOException(finalErr))
                 }
-            }.apply()
+                if (code == HttpURLConnection.HTTP_NOT_MODIFIED && hasCachedRemoteCatalog()) {
+                    val cachedText = runCatching { cacheFile.readText(Charsets.UTF_8) }.getOrNull()
+                    val cachedParsed = cachedText?.let { DeviceHardwareCatalog.parseCatalogJson(it) }.orEmpty()
+                    if (cachedParsed.isNotEmpty()) {
+                        metaPrefs.edit().putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis()).apply()
+                        return@withLock Result.success(DeviceHardwareCatalog.mergeWithBuiltIn(cachedParsed))
+                    }
+                    metaPrefs.edit().remove(KEY_ETAG).apply()
+                    return@withLock Result.failure(IOException("Cached catalog unreadable on 304"))
+                }
+                if (code !in 200..299) {
+                    return@withLock Result.failure(IOException("HTTP $code"))
+                }
 
-            Result.success(DeviceHardwareCatalog.mergeWithBuiltIn(parsed))
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
+                val rawJson = conn.inputStream.use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    val out = ByteArrayOutputStream()
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_RESPONSE_BYTES) {
+                            throw IOException("Catalog exceeds maximum allowed size")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+
+                val parsed = DeviceHardwareCatalog.parseCatalogJson(rawJson)
+                if (parsed.isEmpty()) {
+                    return@withLock Result.failure(IOException("Empty or invalid catalog JSON"))
+                }
+
+                // Atomic cache write using a unique temp file
+                val tmp = File.createTempFile("$CACHE_FILENAME.", ".tmp", context.filesDir)
+                try {
+                    tmp.writeText(rawJson, Charsets.UTF_8)
+                    if (!tmp.renameTo(cacheFile)) {
+                        throw IOException("Failed to atomically replace catalog cache")
+                    }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
+                }
+
+                val etag = conn.getHeaderField("ETag")
+                metaPrefs.edit().apply {
+                    putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis())
+                    if (!etag.isNullOrBlank()) {
+                        putString(KEY_ETAG, etag)
+                    } else {
+                        remove(KEY_ETAG)
+                    }
+                }.apply()
+
+                Result.success(DeviceHardwareCatalog.mergeWithBuiltIn(parsed))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            } finally {
+                conn?.disconnect()
+            }
         }
     }
 }

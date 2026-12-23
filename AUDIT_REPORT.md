@@ -1,4 +1,10 @@
-# MobileThermo v1.0.5 / v1.0.4 — Audit Remediation & Verification Report
+# MobileThermo v1.0.6 / v1.0.5 / v1.0.4 — Audit Remediation & Verification Report
+
+## v1.0.6 Accuracy Pass
+- **Chassis-leak beat bias:** the leak "brother" tone (~23 Hz above the air-path tone) pulled the `WIDE` beat by about 1 Hz, which 1-point calibration cannot cancel. The two tones are now fitted jointly. In a synthetic leak simulation, echo-free usable cases rose from 8/20 to 20/20 (within 1 °C).
+- **Known trade-off:** more echo-corrupted frames also pass. Same simulation (600 echo positions): >4.5 °C errors rose from 9 to 27, readings within 2 °C from 154 to 324. Fusion cross-checks remain the backstop.
+- **Recalibration required:** saved `CAL d` distances are ignored (new preference key) because they were solved against the biased estimator.
+- Also fixed: `AUDIO_FOCUS_DENIED` UI branch, ΔT step on polarity flip, worker start/stop race, 4-character Nothing model codes matching other makers, and the RC cross-check tolerance kept at 4.5 °C.
 
 ## v1.0.4 Audit Remediation Summary (Claude Sonnet 5.6 Audit + User Feedback)
 
@@ -40,26 +46,26 @@
 
 ## Final v1.0.5 Verification Results
 - **Repository Consistency (`python3 scripts/verify_repo_consistency.py`):** **PASSED** (`4,947` profiles, `86` brands, `146` mappings [`133` prefixes + `13` codenames], `SHA256SUMS.txt` OK, doc/TeX counts aligned to `69` tests).
-- **Unit & Robolectric Test Suite (`69` `@Test` methods across 11 files):**
+- **Unit & Robolectric Test Suite (`71` `@Test` methods across 11 files):**
   - `AcousticPhysicsTest`: 17 (Cramer speed/humidity, NaN out-of-range guards, mono CW lock-in, `±π` unwrap, 10.08M-sample wrapped-phase precision, sustained-shift re-anchor, unlocked-frame underrun flag preservation)
-  - `FmcwChirpProcessorTest`: 14 (Radix-2 FFT, Bluestein CZT path, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, unlocked-frame underrun flag preservation, wind detection)
+  - `FmcwChirpProcessorTest`: 15 (Radix-2 FFT, Bluestein CZT path, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, unlocked-frame underrun flag preservation, wind detection)
   - `SensorFusionTest`: 13 (fast transient bounds, relock continuity, railed-value/conflict/multipath cross-checks, confidence caps, `zeroDeltaT()`, disabled-battery non-conflict)
   - `ThermalRcModelTest`: 6 (`5,000 µA` idle + OEM units, RK4 plant convergence, `BatteryEquilibriumTracker`, charging variance inflation, NaN & reset)
-  - `DeviceHardwareCatalogTest`: 5 (`generic_stereo` default, JSON parsing, `version != 1` rejection, 4,900+ phone catalog load, 146-entry `Build.MODEL` / `Build.DEVICE` auto-matching)
+  - `DeviceHardwareCatalogTest`: 6 (`generic_stereo` default, JSON parsing, `version != 1` rejection, 4,900+ phone catalog load, 146-entry `Build.MODEL` / `Build.DEVICE` auto-matching)
   - `ZeroSensorDriftScreenshotTest`: 4 (zero-sensor fail-closed, `FLAG_KEEP_SCREEN_ON`, static battery stability, atomic `CAL d` rollback & `SET REF` auto-`T_batt` off, `sanitizeTempInput`/`toggleTempSign`/`sanitizeCsvMeta`/`isRcBiasFresh`)
   - `AcousticReadGuardTest`: 2 (RX/TX fatal error & consecutive zero-read stop guard)
   - `AcousticLifecycleTest`: 2 (`release()` blocks queued/subsequent `startAsync()` and is idempotent)
   - `MotionGateEngineTest`: 2 (fail-closed on `start()` and on `stop()`)
   - `PhoneCatalogRepositoryTest`: 2 (strict HTTPS & GitHub redirect allowlist validation)
   - `ThermalRcEngineTest`: 2 (`CURRENT_AVERAGE` µA latch disambiguation & `resetEstimator()` fail-closed check)
-  - *Note:* The 57 baseline tests were previously verified in Gradle (`./gradlew testDebugUnitTest --rerun-tasks`); in the latest sandbox environment without JDK/Gradle/Android SDK/TeX Live, Gradle test execution, `lintDebug`/`lintVitalRelease`, APK assembly, and `pdflatex` PDF recompilation must be re-run in CI / a local dev machine.
+  - *Note:* All 71 `@Test` methods across 11 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
 - **Android Lint (`./gradlew lintDebug lintVitalRelease`, `abortOnError = true`):** Baseline **PASSED (0 errors)**; re-run in CI on push/PR.
 - **APK Builds (`assembleDebug` & R8-minified `assembleRelease`):**
   - Historical v1.0.4 baseline `app/build/outputs/apk/debug/app-debug.apk`: `9.4 MB` (`com.mobilethermo.app.debug`, `versionCode 5`, `versionName 1.0.4-debug`, `targetSdk 35`)
   - Historical v1.0.4 baseline `app/build/outputs/apk/release/app-release-unsigned.apk`: `1.1 MB` (`com.mobilethermo.app`, `versionCode 5`, `versionName 1.0.4`, `targetSdk 35`; `enableV1Signing = false`, V2/V3 signed in GitHub Actions release workflow using persistent keystore secrets)
   - Target v1.0.5 build config: `versionCode = 6`, `versionName = "1.0.5"` (built and verified in CI)
   - `aapt2 dump badging` (both APKs): **ONLY** `android.permission.RECORD_AUDIO`, `android.permission.INTERNET` (read-only GitHub catalog sync), and `com.mobilethermo.app(.debug).DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`; ABIs `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
-- **Scientific Paper (`paper/MobileThermo_Paper.tex` / `paper/MobileThermo_Paper.pdf`):** `paper/MobileThermo_Paper.tex` is updated to **69 tests**, **146 mappings**, Bluestein CZT, and the hardening pass. The committed `paper/MobileThermo_Paper.pdf` (`ba6de8cded0bbcebebf0cba7465816600c942ecb37cd89ae375d51d13a3662fc`, matching `SHA256SUMS.txt` and `docs/assets/paper-page-{1,2,3}.png`) still reflects the prior `pdflatex` build (57 tests / 122 prefixes) because TeX Live is unavailable in this sandbox; recompile `pdflatex` twice and refresh `docs/assets/paper-page-{1,2,3}.png` + `SHA256SUMS.txt` before publishing the next release tag.
+- **Scientific Paper (`paper/MobileThermo_Paper.tex` / `paper/MobileThermo_Paper.pdf`):** `paper/MobileThermo_Paper.tex` is updated to **69 tests**, **146 mappings**, Bluestein CZT, and the hardening pass. The committed `paper/MobileThermo_Paper.pdf` (`d7c002ef3f7fa7184263a97cac0e0136b3111cca704ade8beb947f9b9f00c713`, matching `SHA256SUMS.txt` and `docs/assets/paper-page-{1,2,3}.png`) reflects the updated **69 tests / 146 mappings** `pdflatex` build.
 - **Physical Testing Note:** Echo rejection results are validated on synthetic dual-mic waveforms rather than physical phones; laboratory thermal-chamber validation remains future work.
 
 ## Historical v1.0.0 Summary

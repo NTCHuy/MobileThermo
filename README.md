@@ -121,7 +121,7 @@ cd MobileThermo
 
 #### Abstract
 
-Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-first Android application (API 24–35; on-device sensing with optional read-only HTTPS device-catalog sync and zero telemetry upload) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) near-ultrasonic dual-mic FMCW / CW acoustic phase interferometry (`SILENT` 17.0–21.0 kHz, relative-only; opt-in `WIDE` 1.0–21.0 kHz for absolute $d_{\mathrm{STMDD}}$ calibration and multipath-gated $T_{\mathrm{amb}}$) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis, multipath/out-of-range rejection, and battery cross-checks protect the acoustic channel. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM and Robolectric verification suite (69 tests), and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
+Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-first Android application (API 24–35; on-device sensing with optional read-only HTTPS device-catalog sync and zero telemetry upload) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) near-ultrasonic dual-mic FMCW / CW acoustic phase interferometry (`SILENT` 17.0–21.0 kHz, relative-only; opt-in `WIDE` 1.0–21.0 kHz for absolute $d_{\mathrm{STMDD}}$ calibration and multipath-gated $T_{\mathrm{amb}}$) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis, multipath/out-of-range rejection, and battery cross-checks protect the acoustic channel. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM and Robolectric verification suite (71 tests), and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
 
 #### 1. Introduction
 
@@ -243,7 +243,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 
 ## Verification & Audit
 
-* **JVM Physics, Catalog & Robolectric Suite (69 tests):** Deterministic unit tests covering `AcousticPhysicsTest`, `FmcwChirpProcessorTest`, `AcousticReadGuardTest`, `AcousticLifecycleTest`, `ThermalRcModelTest`, `ThermalRcEngineTest`, `SensorFusionTest`, `DeviceHardwareCatalogTest`, `PhoneCatalogRepositoryTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
+* **JVM Physics, Catalog & Robolectric Suite (71 tests):** Deterministic unit tests covering `AcousticPhysicsTest`, `FmcwChirpProcessorTest`, `AcousticReadGuardTest`, `AcousticLifecycleTest`, `ThermalRcModelTest`, `ThermalRcEngineTest`, `SensorFusionTest`, `DeviceHardwareCatalogTest`, `PhoneCatalogRepositoryTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
 
 * **Strict Android Lint:** `0` errors on both `lintDebug` and `lintVitalRelease` (`abortOnError = true`).
 
@@ -267,7 +267,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
   title     = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
   author    = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
   year      = {2026},
-  version   = {1.0.5},
+  version   = {1.0.6},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.25453521},
   url       = {https://github.com/NTCHuy/MobileThermo},

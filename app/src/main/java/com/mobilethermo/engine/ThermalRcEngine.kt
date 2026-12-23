@@ -87,7 +87,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     @Volatile private var hwPressHpa: Double? = null
 
     private var lastSampleElapsedMs: Long = 0L
-    private var sessionForceMicroAmps: Boolean? = null
+    @Volatile private var sessionForceMicroAmps: Boolean? = null
+    private var consecutiveMicroAmpSpikes: Int = 0
     private var registered = false
     @Volatile private var lastHeadroomPollMs: Long = 0L
     @Volatile private var cachedHeadroomNorm: Double = Double.NaN
@@ -142,7 +143,10 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             estimator.reset()
             equilibriumTracker.reset()
             lastSampleElapsedMs = 0L
+            sessionForceMicroAmps = null
+            consecutiveMicroAmpSpikes = 0
         }
+        cachedHeadroomNorm = Double.NaN
         hwAmbC = null
         hwRhPct = null
         hwPressHpa = null
@@ -163,6 +167,12 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             registered = false
         }
         sensorManager.unregisterListener(this)
+        synchronized(stateLock) {
+            lastSampleElapsedMs = 0L
+        }
+        hwAmbC = null
+        hwRhPct = null
+        hwPressHpa = null
     }
 
     /** Called periodically from Dispatchers.Default loop to propagate the Thermal-RC Kalman filter. */
@@ -200,17 +210,19 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (nowMs - lastHeadroomPollMs >= 15_000L)) {
             lastHeadroomPollMs = nowMs
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !headroomThresholdsLoaded) {
-                headroomThresholdsLoaded = true
                 runCatching {
                     val thresholds = powerManager.thermalHeadroomThresholds
                     thresholds[PowerManager.THERMAL_STATUS_LIGHT]?.let { t ->
                         if (t.isFinite() && t > 0.1f) cachedLightThreshold = t
                     }
+                    headroomThresholdsLoaded = true
                 }
             }
             val rawHeadroom = runCatching { powerManager.getThermalHeadroom(0) }.getOrDefault(Float.NaN)
-            if (rawHeadroom.isFinite()) {
-                cachedHeadroomNorm = (rawHeadroom / cachedLightThreshold).toDouble()
+            cachedHeadroomNorm = if (rawHeadroom.isFinite()) {
+                (rawHeadroom / cachedLightThreshold).toDouble()
+            } else {
+                Double.NaN
             }
         }
         val adpfSoCSelfHeat = (cachedHeadroomNorm.isFinite() && cachedHeadroomNorm >= 1.0) ||
@@ -228,8 +240,14 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             }
             lastSampleElapsedMs = nowMs
 
-            if (shouldLatchMicroAmps(rawCurrent, avgCurrent)) {
+            val avgValid = avgCurrent != Int.MIN_VALUE.toLong() && avgCurrent != Long.MIN_VALUE
+            if (avgValid && abs(avgCurrent) >= MICRO_AMP_THRESHOLD) {
                 sessionForceMicroAmps = true
+            } else if (shouldLatchMicroAmps(rawCurrent, Int.MIN_VALUE.toLong())) {
+                consecutiveMicroAmpSpikes++
+                if (consecutiveMicroAmpSpikes >= 2) sessionForceMicroAmps = true
+            } else {
+                consecutiveMicroAmpSpikes = 0
             }
             val normCur = BatteryCurrentNormalizer.normalizeToDischargeMa(
                 rawValue = rawCurrent,

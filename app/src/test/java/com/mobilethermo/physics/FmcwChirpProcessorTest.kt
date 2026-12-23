@@ -379,7 +379,7 @@ class FmcwChirpProcessorTest {
         var lastRes: FmcwChirpProcessor.FmcwFrameResult? = null
         repeat(12) {
             // 0 Hz cross-term nearLeak*farLeak (0.45*0.75 = 0.3375) is 2x stronger than nearAir*farAir (0.175);
-            // DC notch cancels the 0 Hz skirt so peak stays on air-borne beat (~33-36 Hz) instead of fSearchMin (~17 Hz)
+            // DC notch cancels the 0 Hz skirt so peak stays on air-borne beat (~20.4 Hz) instead of fSearchMin (~17 Hz)
             val near = combineWeighted(0.70 to nearAir, 0.45 to leak)
             val far = combineWeighted(0.25 to farAir, 0.75 to leak)
             lastRes = proc.pushStereoBlock(near, far, nominalPathLengthM = 0.150)
@@ -625,5 +625,45 @@ class FmcwChirpProcessorTest {
         }
         assertTrue("Expected FMCW lock to resume after silence", reanchored.isLocked)
         assertEquals(0.0, reanchored.deltaPhaseFromZeroRad, 0.05)
+    }
+
+    @Test
+    fun `chassis leak does not bias temperature after one point calibration`() {
+        val d = 0.14
+        fun beatAndTemp(trueC: Double, calibratedM: Double): Pair<Double, Double> {
+            val proc = FmcwChirpProcessor(48_000, ChirpBand.WIDE)
+            val c = CramerAcoustics.speedOfSoundMps(trueC)
+            val tx = proc.txWaveform
+            val nearAir = delayed(tx, 0.034 / c * 48_000)
+            val farAir = delayed(tx, (0.034 + d) / c * 48_000)
+            val near = DoubleArray(tx.size) { 0.2 * (0.70 * nearAir[it] + 0.45 * tx[it]) }
+            val far = DoubleArray(tx.size) { 0.2 * (0.25 * farAir[it] + 0.75 * tx[it]) }
+            var res = proc.pushStereoBlock(near, far, 0.14, calibratedM)
+            repeat(29) { res = proc.pushStereoBlock(near, far, 0.14, calibratedM) }
+            return res.smoothedBeatFreqHz to res.absoluteTempC
+        }
+        val beat = beatAndTemp(20.0, Double.NaN).first
+        val cal = FmcwChirpProcessor(48_000, ChirpBand.WIDE).calibratePathLengthM(beat, 20.0)
+        for (t in listOf(10.0, 20.0, 30.0)) {
+            assertEquals(t, beatAndTemp(t, cal).second, 1.0)
+        }
+    }
+
+    /** Exact circular fractional-sample delay (the TX frame loops, so circular is faithful). */
+    private fun delayed(x: DoubleArray, samples: Double): DoubleArray {
+        val n = x.size
+        val re = x.copyOf()
+        val im = DoubleArray(n)
+        Radix2Fft.transform(re, im, false)
+        for (k in 0 until n) {
+            val f = if (k <= n / 2) k else k - n
+            val a = -2.0 * Math.PI * f * samples / n
+            val r = re[k]
+            val i = im[k]
+            re[k] = r * Math.cos(a) - i * Math.sin(a)
+            im[k] = r * Math.sin(a) + i * Math.cos(a)
+        }
+        Radix2Fft.transform(re, im, true)
+        return re
     }
 }

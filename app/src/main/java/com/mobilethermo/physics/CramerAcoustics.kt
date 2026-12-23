@@ -258,12 +258,12 @@ object CramerAcoustics {
             val s = phaseSensitivityRadPerK(pathLengthM, freqHz, safeRefT, rhFraction, pressurePa)
             val guess = if (s > 1e-12) safeRefT + deltaPhiRad / s else safeRefT
             val t1 = tempFromSpeedOfSoundAtFixedXwC(c1, xw, guess, pressurePa)
-            if (t1.isFinite() && t1 > -19.99 && t1 < 59.99) {
-                return t1 - safeRefT
+            if (t1.isFinite()) {
+                return t1.coerceIn(-19.99, 59.99) - safeRefT
             }
         }
         val s = phaseSensitivityRadPerK(pathLengthM, freqHz, safeRefT, rhFraction, pressurePa)
-        return if (s > 1e-12) deltaPhiRad / s else 0.0
+        return if (s > 1e-12) (deltaPhiRad / s).coerceIn(-19.99 - safeRefT, 59.99 - safeRefT) else 0.0
     }
 
     /**
@@ -431,7 +431,7 @@ class LockInDemodulator(
                 consecutiveTransientGlitches = 0
                 emaI = rawI
                 emaQ = rawQ
-                emaMag = if (!emaInit) rawMag else (emaMag + magAlpha * (rawMag - emaMag))
+                emaMag = rawMag
                 emaInit = true
                 val wrapped = atan2(emaQ, emaI)
                 if (!hasLastPhase) {

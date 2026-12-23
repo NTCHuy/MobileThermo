@@ -42,8 +42,10 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     private val gravity = DoubleArray(3)
     private var gravityInit = false
     private var latestGyro = 0.0
+    private var gyroInit = false
     private var latestTilt = 0.0
     private var gateOpen = false
+    private var isHeldInHand = false
     private var stableSinceMs = 0L
     private var lastEvalElapsedMs = 0L
     private var hasMotionSensor = false
@@ -90,8 +92,10 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         gravity.fill(0.0)
         gravityInit = false
         latestGyro = 0.0
+        gyroInit = false
         latestTilt = 0.0
         gateOpen = false
+        isHeldInHand = false
         stableSinceMs = 0L
         lastEvalElapsedMs = 0L
     }
@@ -142,7 +146,13 @@ class MotionGateEngine(context: Context) : SensorEventListener {
                 val gy = event.values[1].toDouble()
                 val gz = event.values[2].toDouble()
                 if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return
-                latestGyro = sqrt(gx * gx + gy * gy + gz * gz)
+                val instGyro = sqrt(gx * gx + gy * gy + gz * gz)
+                latestGyro = if (!gyroInit) {
+                    gyroInit = true
+                    instGyro
+                } else {
+                    0.75 * latestGyro + 0.25 * instGyro
+                }
                 evaluateThrottled()
             }
         }
@@ -184,9 +194,16 @@ class MotionGateEngine(context: Context) : SensorEventListener {
             }
         }
 
+        if (!gateOpen) {
+            isHeldInHand = false
+        } else if (!isHeldInHand) {
+            if (latestTilt > 26.0 || g > 0.06) isHeldInHand = true
+        } else {
+            if (latestTilt <= 22.0 && g <= 0.035) isHeldInHand = false
+        }
         val regime = when {
             !gateOpen -> DeviceMotionRegime.IN_MOTION
-            latestTilt > 22.0 || g > 0.035 -> DeviceMotionRegime.HELD_IN_HAND
+            isHeldInHand -> DeviceMotionRegime.HELD_IN_HAND
             else -> DeviceMotionRegime.STATIONARY_FLAT
         }
 

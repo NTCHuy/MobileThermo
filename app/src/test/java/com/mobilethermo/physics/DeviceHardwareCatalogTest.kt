@@ -1,5 +1,6 @@
 package com.mobilethermo.physics
 
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -125,5 +126,10 @@ class DeviceHardwareCatalogTest {
         assertTrue(DeviceHardwareCatalog.parseCatalogJson(futureJson).isEmpty())
         val zeroVersionJson = """{"version":0,"count":1,"profiles":[{"id":"x","n":"X","s":"X","b":"B","l":0.14,"r":4.0,"t":900,"d":1}]}"""
         assertTrue(DeviceHardwareCatalog.parseCatalogJson(zeroVersionJson).isEmpty())
+    }
+
+    @Test
+    fun `short Nothing model codes do not match other makers`() {
+        assertNull(DeviceHardwareCatalog.matchDevice("Acme", "A0151"))
     }
 }

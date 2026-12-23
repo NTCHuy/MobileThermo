@@ -471,7 +471,7 @@ object DeviceHardwareCatalog {
     private val nonAlnumRegex = Regex("[^a-z0-9]+")
 
     private fun normalizeDeviceString(raw: String): String =
-        raw.lowercase(Locale.US).replace(nonAlnumRegex, " ").trim()
+        raw.lowercase(Locale.US).replace("+", " plus ").replace(nonAlnumRegex, " ").trim()
 
     private fun resolveMapping(
         mapping: ModelCodeMapping,
@@ -509,6 +509,10 @@ object DeviceHardwareCatalog {
         if (rawUpper.length >= 4) {
             for ((prefix, mapping) in modelCodePrefixEntriesSorted) {
                 val prefixCompact = prefix.replace("-", "")
+                // Nothing's codes are only four characters ("A065"), so require the maker to match too.
+                if (mapping.catalogId.startsWith("nothing_") &&
+                    !manufacturer.orEmpty().contains("nothing", ignoreCase = true)
+                ) continue
                 if (rawUpper.startsWith(prefix) || rawUpperCompact.startsWith(prefixCompact)) {
                     resolveMapping(mapping, catalog)?.let { return it }
                 }

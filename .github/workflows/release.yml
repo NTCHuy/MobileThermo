@@ -24,11 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
       - name: Resolve and validate release tag
         id: meta
         shell: bash
@@ -46,6 +41,11 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
 
       - name: Verify release tag matches app/build.gradle.kts versionName
         shell: bash
@@ -84,6 +84,7 @@ jobs:
             echo "  gh secret set ANDROID_KEY_PASSWORD"
             exit 1
           fi
+          install -m 600 /dev/null "$RUNNER_TEMP/release.keystore"
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
           echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
           echo "Persistent release signing keystore configured."

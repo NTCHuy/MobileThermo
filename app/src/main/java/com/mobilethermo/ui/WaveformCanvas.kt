@@ -66,7 +66,7 @@ fun DualTraceWaveformCard(
     fillHeight: Boolean = false
 ) {
     val stats = remember(samples, unit, windowMs) {
-        val latestTs = samples.lastOrNull()?.timestampMs ?: 0L
+        val latestTs = samples.maxOfOrNull { it.timestampMs } ?: 0L
         val startTs = latestTs - windowMs
         val visible = ArrayList<WaveformPoint>(samples.size)
         var maxAbs = if (unit == TemperatureUnit.CELSIUS) 0.5 else 1.0
@@ -118,14 +118,15 @@ fun DualTraceWaveformCard(
     val fillPath = remember { Path() }
     val snrPath = remember { Path() }
 
-    val lastVal = visible.lastOrNull { it.deltaTC.isFinite() }?.deltaTC ?: 0.0
+    val lastFiniteDelta = visible.lastOrNull { it.deltaTC.isFinite() }?.deltaTC
     val traceColor = when {
-        visible.none { it.deltaTC.isFinite() } -> ThermoColors.CoolingCyan
-        abs(lastVal) < 0.05 -> ThermoColors.NeutralWhite
-        lastVal > 0.0 -> ThermoColors.WarmingAmber
+        lastFiniteDelta == null -> ThermoColors.CoolingCyan
+        abs(lastFiniteDelta) < 0.05 -> ThermoColors.NeutralWhite
+        lastFiniteDelta > 0.0 -> ThermoColors.WarmingAmber
         else -> ThermoColors.CoolingCyan
     }
 
+    val windowSec = (windowMs / 1000L).coerceAtLeast(1L)
     val latestDeltaText = visible.lastOrNull()?.let { unit.formatDelta(it.deltaTC) } ?: "--"
     val latestSnrText = visible.lastOrNull()?.snrDb?.takeIf { it.isFinite() }
         ?.let { String.format(Locale.US, "%.0f dB", it) } ?: "--"
@@ -138,7 +139,7 @@ fun DualTraceWaveformCard(
             .border(1.dp, ThermoColors.Border, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp)
             .semantics {
-                contentDescription = "60 second waveform plot, latest delta T $latestDeltaText ${unit.symbol}, SNR $latestSnrText"
+                contentDescription = "$windowSec second waveform plot, latest delta T $latestDeltaText ${unit.symbol}, SNR $latestSnrText"
             },
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -155,7 +156,7 @@ fun DualTraceWaveformCard(
                 LegendDot("SNR", ThermoColors.SnrTrace)
             }
             Text(
-                text = "60s",
+                text = "${windowSec}s",
                 style = ThermoTypography.AxisLabel,
                 color = ThermoColors.TextMuted
             )
@@ -327,7 +328,7 @@ fun DualTraceWaveformCard(
                     Text(
                         text = String.format(Locale.US, "%.0fdB", snrMin),
                         style = ThermoTypography.AxisLabel,
-                        color = ThermoColors.SnrTrace.copy(alpha = 0.7f),
+                        color = ThermoColors.SnrTrace.copy(alpha = 0.90f),
                         maxLines = 1
                     )
                 }
@@ -340,8 +341,8 @@ fun DualTraceWaveformCard(
                 .padding(start = 54.dp, end = if (hasSnr) 40.dp else 0.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("-60s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)
-            Text("-30s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)
+            Text("-${windowSec}s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)
+            Text("-${windowSec / 2L}s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)
             Text("0s", style = ThermoTypography.AxisLabel, color = ThermoColors.TextMuted)
         }
     }
