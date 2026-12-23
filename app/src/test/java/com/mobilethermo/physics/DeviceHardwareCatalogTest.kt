@@ -104,6 +104,13 @@ class DeviceHardwareCatalogTest {
             DeviceHardwareCatalog.parseCatalogJson(file.readText(Charsets.UTF_8))
         )
         assertEquals("samsung_galaxy_s24_ultra", DeviceHardwareCatalog.matchDevice("samsung", "SM-S928B", fullCatalog)?.id)
+        val s24 = DeviceHardwareCatalog.matchDevice("samsung", "SM-S921B", fullCatalog)
+        val s24Plus = DeviceHardwareCatalog.matchDevice("samsung", "SM-S926B", fullCatalog)
+        assertEquals("samsung_galaxy_s24", s24?.id)
+        assertEquals("samsung_galaxy_s24_plus", s24Plus?.id)
+        assertTrue("Compact S24 path (${s24!!.acousticPathLengthM}) must be shorter than S24+ (${s24Plus!!.acousticPathLengthM})",
+            s24.acousticPathLengthM < s24Plus.acousticPathLengthM)
+        assertEquals("xiaomi_redmi_note_13_pro_plus_5g", DeviceHardwareCatalog.matchDevice("Xiaomi", "23090RA98G", fullCatalog)?.id)
         assertEquals("samsung_galaxy_a15", DeviceHardwareCatalog.matchDevice("samsung", "SM-A155F", fullCatalog)?.id)
         assertEquals("xiaomi_redmi_note_13_5g", DeviceHardwareCatalog.matchDevice("Xiaomi", "2312DRAABG", fullCatalog)?.id)
         assertEquals("oppo_find_x8", DeviceHardwareCatalog.matchDevice("OPPO", "CPH2651", fullCatalog)?.id)
@@ -116,5 +123,7 @@ class DeviceHardwareCatalogTest {
 
         val futureJson = """{"version":2,"count":1,"profiles":[{"id":"x","n":"X","s":"X","b":"B","l":0.14,"r":4.0,"t":900,"d":1}]}"""
         assertTrue(DeviceHardwareCatalog.parseCatalogJson(futureJson).isEmpty())
+        val zeroVersionJson = """{"version":0,"count":1,"profiles":[{"id":"x","n":"X","s":"X","b":"B","l":0.14,"r":4.0,"t":900,"d":1}]}"""
+        assertTrue(DeviceHardwareCatalog.parseCatalogJson(zeroVersionJson).isEmpty())
     }
 }

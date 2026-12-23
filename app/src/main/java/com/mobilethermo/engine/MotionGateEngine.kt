@@ -48,6 +48,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
     private var lastEvalElapsedMs = 0L
     private var hasMotionSensor = false
     private var hasLinearAccel = false
+    private var hasGyro = false
 
     @Synchronized
     fun start() {
@@ -56,6 +57,7 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         val linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         hasLinearAccel = (linearAccel != null)
+        hasGyro = (gyro != null)
         hasMotionSensor = (accel != null || linearAccel != null)
         // Fail closed until real IMU samples arrive and confirm stillness for 450 ms
         gateOpen = false
@@ -159,10 +161,11 @@ class MotionGateEngine(context: Context) : SensorEventListener {
         lastEvalElapsedMs = now
 
         val variance = computeVariance()
-        val g = latestGyro
+        val meanSq = computeMeanSquare()
+        val g = if (hasGyro) latestGyro else 0.0
 
-        val movingNow = (variance > 0.08) || (g > 0.28)
-        val calmNow = (variance < 0.025) && (g < 0.12)
+        val movingNow = (variance > 0.08) || (meanSq > 0.25) || (g > 0.28)
+        val calmNow = (variance < 0.025) && (meanSq < 0.09) && (g < 0.12)
 
         if (movingNow) {
             gateOpen = false
@@ -188,12 +191,22 @@ class MotionGateEngine(context: Context) : SensorEventListener {
 
         _reading.value = MotionReading(
             accelVarianceM2S4 = variance,
-            gyroNormRadS = g,
+            gyroNormRadS = if (hasGyro) g else Double.NaN,
             tiltDegrees = latestTilt,
             isAcousticGateOpen = gateOpen,
             regime = regime,
             sensorsAvailable = hasMotionSensor
         )
+    }
+
+    private fun computeMeanSquare(): Double {
+        if (count < 1) return 0.0
+        var sumSq = 0.0
+        for (i in 0 until count) {
+            val v = window[i]
+            sumSq += v * v
+        }
+        return sumSq / count
     }
 
     private fun computeVariance(): Double {

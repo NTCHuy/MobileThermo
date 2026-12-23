@@ -240,8 +240,54 @@ class AcousticPhysicsTest {
 
         // Nearby object/hand doubles carrier amplitude and shifts phase by 0.6 rad
         val mpRes = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 0.6, amp = 0.95))
+        samplePos += blockN
         assertTrue(mpRes.glitchRejected)
         assertEquals(0.0, mpRes.deltaPhaseFromZeroRad, 0.05)
+
+        // When the transient disturbance clears, subsequent clean blocks must stay at 0 (no permanent bias)
+        var postRes = mpRes
+        repeat(6) {
+            postRes = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+            samplePos += blockN
+        }
+        assertFalse(postRes.glitchRejected)
+        assertEquals(
+            "Transient amplitude/phase glitch must not leave permanent bias after clean recovery",
+            0.0,
+            postRes.deltaPhaseFromZeroRad,
+            0.05
+        )
+    }
+
+    @Test
+    fun lockInDemodulator_reanchorsCleanlyAfterSustainedAmplitudeShift() {
+        val demod = LockInDemodulator(sampleRateHz = fs, carrierHz = fc)
+        var samplePos = 0L
+        val basePhase = 0.4
+        repeat(10) {
+            demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+            samplePos += blockN
+        }
+        demod.zeroBaseline()
+        demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase, amp = 0.5))
+        samplePos += blockN
+
+        // Sustained 2x amplitude + phase shift (e.g. permanent volume/environment change) re-anchors cleanly
+        var res = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 0.6, amp = 0.95))
+        samplePos += blockN
+        repeat(5) {
+            res = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 0.6, amp = 0.95))
+            samplePos += blockN
+        }
+        assertEquals(0.0, res.deltaPhaseFromZeroRad, 0.05)
+
+        // Subsequent normal temperature drift from the new steady state tracks cleanly
+        repeat(10) {
+            res = demod.processBlock(synthSineBlock(fc, samplePos, blockN, basePhase + 0.72, amp = 0.95))
+            samplePos += blockN
+        }
+        assertFalse(res.glitchRejected)
+        assertEquals(0.12, res.deltaPhaseFromZeroRad, 0.03)
     }
 
     @Test

@@ -4,6 +4,7 @@ import android.content.Context
 import com.mobilethermo.BuildConfig
 import com.mobilethermo.physics.DeviceHardwareCatalog
 import com.mobilethermo.physics.DeviceHardwareProfile
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -99,6 +100,16 @@ class PhoneCatalogRepository(private val context: Context) {
                 }
             }
             val code = conn.responseCode
+            val finalUrl = conn.url
+            if (!finalUrl.protocol.equals("https", ignoreCase = true)) {
+                return@withContext Result.failure(IOException("Redirect downgraded from HTTPS"))
+            }
+            if (urlString == GITHUB_CATALOG_URL) {
+                val finalHost = finalUrl.host.lowercase(Locale.US)
+                if (finalHost != "raw.githubusercontent.com" && !finalHost.endsWith(".githubusercontent.com")) {
+                    return@withContext Result.failure(IOException("Untrusted redirect host: $finalHost"))
+                }
+            }
             if (code == HttpURLConnection.HTTP_NOT_MODIFIED && hasCachedRemoteCatalog()) {
                 metaPrefs.edit().putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis()).apply()
                 return@withContext Result.success(loadCachedCatalog())
@@ -139,7 +150,11 @@ class PhoneCatalogRepository(private val context: Context) {
             val etag = conn.getHeaderField("ETag")
             metaPrefs.edit().apply {
                 putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis())
-                if (!etag.isNullOrBlank()) putString(KEY_ETAG, etag)
+                if (!etag.isNullOrBlank()) {
+                    putString(KEY_ETAG, etag)
+                } else {
+                    remove(KEY_ETAG)
+                }
             }.apply()
 
             Result.success(DeviceHardwareCatalog.mergeWithBuiltIn(parsed))

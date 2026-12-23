@@ -40,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -150,21 +151,21 @@ enum class CatalogSyncStatus {
 fun ThermoDashboardScreen(
     state: ThermoUiState,
     onToggleUnit: () -> Unit,
-    onToggleChirpBand: () -> Unit = {},
     onZero: () -> Unit,
     onSweep: () -> Unit,
     onAcousticToggle: (Boolean) -> Unit,
     onThermalRcToggle: (Boolean) -> Unit,
     onAcousticDenied: () -> Unit,
-    onCalibrationPermissionDenied: () -> Unit = {},
     onExportCsv: () -> Unit,
+    modifier: Modifier = Modifier,
+    onToggleChirpBand: () -> Unit = {},
+    onCalibrationPermissionDenied: () -> Unit = {},
     onCancelCalibration: () -> Unit = {},
     onClearCalibration: () -> Unit = {},
     onApplyReferenceTemp: (Double) -> Unit = {},
     onApplyReferenceAnchor: (Double) -> Unit = {},
     onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
-    onSyncCatalog: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onSyncCatalog: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var pendingSweep by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -467,6 +468,7 @@ private fun TopStatusBar(
                 active = isWide || state.acousticEnabled,
                 activeColor = if (isWide) ThermoColors.WarmingAmber else ThermoColors.CoolingCyan,
                 onClickLabel = if (isWide) "Switch to 17-21 kHz near-ultrasonic chirp" else "Switch to wideband phase-whitened chirp",
+                stateDesc = if (isWide) "Wideband 1 to 21 kHz" else "Near-ultrasonic 17 to 21 kHz",
                 onClick = onToggleChirpBand
             )
             val hasCalPath = state.calibratedPathLengthM.isFinite()
@@ -551,7 +553,8 @@ private fun ChannelTogglePill(
     active: Boolean,
     activeColor: Color,
     onClickLabel: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    stateDesc: String? = null
 ) {
     val fg = when {
         !enabled -> ThermoColors.TextMuted
@@ -570,7 +573,7 @@ private fun ChannelTogglePill(
                 onClick = onClick
             )
             .semantics(mergeDescendants = true) {
-                stateDescription = if (enabled) "On" else "Off"
+                stateDescription = stateDesc ?: if (enabled) "On" else "Off"
             },
         contentAlignment = Alignment.Center
     ) {
@@ -791,39 +794,77 @@ private fun CalibrationDialog(
             }
 
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ThermoColors.Background)
-                    .border(1.dp, ThermoColors.Border, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    if (refInput.isEmpty()) {
-                        Text(
-                            text = "REF ${state.unit.symbol}",
-                            style = ThermoTypography.Pill,
-                            color = ThermoColors.TextMuted
-                        )
-                    }
-                    BasicTextField(
-                        value = refInput,
-                        onValueChange = { if (it.length <= 7) refInput = it },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        textStyle = ThermoTypography.MetricValue.copy(color = ThermoColors.TextPrimary),
-                        cursorBrush = SolidColor(ThermoColors.CoolingCyan),
-                        modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ThermoColors.Background)
+                        .border(1.dp, ThermoColors.Border, RoundedCornerShape(10.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = "Toggle negative sign",
+                            onClick = {
+                                refInput = if (refInput.startsWith("-")) {
+                                    refInput.drop(1)
+                                } else if (refInput.length < 7) {
+                                    "-$refInput"
+                                } else {
+                                    refInput
+                                }
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "±",
+                        style = ThermoTypography.MetricValue,
+                        color = ThermoColors.TextSecondary
                     )
                 }
-                Text(
-                    text = state.unit.symbol,
-                    style = ThermoTypography.Pill,
-                    color = ThermoColors.TextMuted
-                )
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ThermoColors.Background)
+                        .border(1.dp, ThermoColors.Border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (refInput.isEmpty()) {
+                            Text(
+                                text = "REF ${state.unit.symbol}",
+                                style = ThermoTypography.Pill,
+                                color = ThermoColors.TextMuted
+                            )
+                        }
+                        BasicTextField(
+                            value = refInput,
+                            onValueChange = { raw ->
+                                if (raw.length <= 7 && raw.all { ch -> ch.isDigit() || ch == '.' || ch == ',' || ch == '-' }) {
+                                    refInput = raw
+                                }
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                            textStyle = ThermoTypography.MetricValue.copy(color = ThermoColors.TextPrimary),
+                            cursorBrush = SolidColor(ThermoColors.CoolingCyan),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        text = state.unit.symbol,
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.TextMuted
+                    )
+                }
             }
 
             Row(
@@ -834,6 +875,7 @@ private fun CalibrationDialog(
                     label = "SET REF",
                     contentDesc = "Set reference temperature anchor and turn battery estimate off",
                     accent = if (refValid) ThermoColors.CoolingCyan else null,
+                    enabled = refValid,
                     onClick = { if (refValid) onApplyRefAnchor(parsedRef) },
                     modifier = Modifier.weight(1f)
                 )
@@ -841,6 +883,7 @@ private fun CalibrationDialog(
                     label = "CAL d",
                     contentDesc = "Run 12 second wideband distance calibration and turn battery estimate off",
                     accent = if (refValid) ThermoColors.ActiveEmerald else null,
+                    enabled = refValid,
                     onClick = { if (refValid) onApplyRefTemp(parsedRef) },
                     modifier = Modifier.weight(1f)
                 )
@@ -1144,7 +1187,8 @@ private fun ActionButton(
     contentDesc: String,
     accent: Color?,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val bg = accent?.copy(alpha = 0.14f) ?: ThermoColors.Surface
     val border = accent?.copy(alpha = 0.65f) ?: ThermoColors.Border
@@ -1153,10 +1197,12 @@ private fun ActionButton(
     Box(
         modifier = modifier
             .height(48.dp)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(10.dp))
             .clickable(
+                enabled = enabled,
                 role = Role.Button,
                 onClick = onClick
             )

@@ -29,17 +29,36 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid release tag format: '$TAG' (expected vX.Y.Z)"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
+
+      - name: Verify release tag matches app/build.gradle.kts versionName
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          APP_VER=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "v${APP_VER}" != "$TAG" ]; then
+            echo "ERROR: Release tag '$TAG' does not match app/build.gradle.kts versionName 'v${APP_VER}'."
+            echo "Refusing to publish a mismatched tag/APK."
+            exit 1
+          fi
+          echo "Verified tag $TAG matches versionName $APP_VER."
 
       - name: Require persistent release signing secrets
         shell: bash
@@ -121,8 +140,9 @@ jobs:
 
       - name: Package signed release artifacts & SHA-256 checksums
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/MobileThermo-${TAG}-release.apk"
           if [ -f paper/MobileThermo_Paper.pdf ]; then
@@ -131,6 +151,11 @@ jobs:
           (cd dist && sha256sum *.apk *.pdf > SHA256SUMS.txt 2>/dev/null || sha256sum *.apk > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
+
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Upload Signed Release APK & Paper to GitHub Release
         uses: softprops/action-gh-release@v2

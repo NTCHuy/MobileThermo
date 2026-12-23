@@ -1,5 +1,6 @@
 package com.mobilethermo.engine
 
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -122,6 +123,18 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
             equilibriumTracker.reset()
             lastSampleElapsedMs = 0L
         }
+    }
+
+    /** Reset Kalman/equilibrium state and stale hardware sensor readings after long background idle. */
+    fun resetEstimator() {
+        synchronized(stateLock) {
+            estimator.reset()
+            equilibriumTracker.reset()
+            lastSampleElapsedMs = 0L
+        }
+        hwAmbC = null
+        hwRhPct = null
+        hwPressHpa = null
     }
 
     fun setAmbientBiasOffset(offsetC: Double) {
@@ -282,6 +295,8 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         )
     }
 
+    // Android provides no public API for OEM-customized SCREEN_BRIGHTNESS upper bounds across API 24-35.
+    @SuppressLint("DiscouragedApi")
     private fun detectSystemMaxBrightness(): Double {
         return runCatching {
             val res = Resources.getSystem()

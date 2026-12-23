@@ -1,5 +1,6 @@
 package com.mobilethermo.physics
 
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
@@ -164,6 +165,7 @@ class FmcwChirpProcessor(
         private const val MAX_PHASE_STEP_RAD = 0.65
         private const val MAX_PEAK_AMP_REL_JUMP = 0.40
         private const val PEAK_AMP_EMA_ALPHA = 0.15
+        private const val PERSISTENT_GLITCH_REANCHOR_FRAMES = 5
         private const val WIDE_MULTIPATH_SPLIT_HZ = 1.50
         private const val WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65
         private const val WIDE_MULTIPATH_MAINLOBE_RES = 0.105
@@ -234,6 +236,17 @@ class FmcwChirpProcessor(
     private val curNegRe = DoubleArray(zoomCount)
     private val curNegIm = DoubleArray(zoomCount)
 
+    // Pre-allocated Bluestein Chirp-Z Transform (CZT) tables & scratch buffers for O((N+M) log(N+M)) Zoom-DFT
+    private val cztFftLen: Int = Radix2Fft.nextPow2(frameSamples + zoomCount - 1)
+    private val cztInWRe = DoubleArray(frameSamples)
+    private val cztInWIm = DoubleArray(frameSamples)
+    private val cztOutWRe = DoubleArray(zoomCount)
+    private val cztOutWIm = DoubleArray(zoomCount)
+    private val cztKernelFftRe = DoubleArray(cztFftLen)
+    private val cztKernelFftIm = DoubleArray(cztFftLen)
+    private val cztWorkRe = DoubleArray(cztFftLen)
+    private val cztWorkIm = DoubleArray(cztFftLen)
+
     // Pre-allocated scratch buffers for impulsive gating & MAP peak selection (zero per-frame GC)
     private val subRmsScratch = DoubleArray(32)
     private val subRmsSorted = DoubleArray(32)
@@ -250,12 +263,14 @@ class FmcwChirpProcessor(
     private var mainlobeResInit = false
     private var peakAmpEma = 0.0
     private var peakAmpEmaInit = false
+    private var consecutiveGlitchFrames = 0
     private var hasLastPhase = false
     private var lastWrappedPhase = 0.0
     private var unwrappedPhase = 0.0
     private var zeroBaselinePhase = Double.NaN
     private val pendingZeroGen = AtomicInteger(0)
     private var appliedZeroGen = 0
+    private val externalGlitchFlag = AtomicBoolean(false)
 
     // Pre-allocated sliding 2*N stereo ring buffer for contiguous chirp extraction
     private val ringL = DoubleArray(frameSamples * 2)
@@ -312,6 +327,33 @@ class FmcwChirpProcessor(
         for (i in 0 until syncFftLen) {
             syncRefConjIm[i] = -syncRefConjIm[i]
         }
+
+        // Precompute exact midpoint-referenced Bluestein CZT tables for fast O(L log L) Zoom-DFT
+        val midIdx = 0.5 * (frameSamples - 1)
+        val w0 = TWO_PI * zoomMinHz / sampleRateHz
+        val dw = TWO_PI * zoomStepHz / sampleRateHz
+        for (n in 0 until frameSamples) {
+            val ang = -(w0 * n + 0.5 * dw * n * n)
+            cztInWRe[n] = cos(ang)
+            cztInWIm[n] = sin(ang)
+        }
+        for (b in 0 until zoomCount) {
+            val f = zoomMinHz + b * zoomStepHz
+            val ang = TWO_PI * f * midIdx / sampleRateHz - 0.5 * dw * b * b
+            cztOutWRe[b] = cos(ang)
+            cztOutWIm[b] = sin(ang)
+        }
+        for (k in 0 until zoomCount) {
+            val ang = 0.5 * dw * k * k
+            cztKernelFftRe[k] = cos(ang)
+            cztKernelFftIm[k] = sin(ang)
+        }
+        for (k in 1 until frameSamples) {
+            val ang = 0.5 * dw * k * k
+            cztKernelFftRe[cztFftLen - k] = cos(ang)
+            cztKernelFftIm[cztFftLen - k] = sin(ang)
+        }
+        Radix2Fft.transform(cztKernelFftRe, cztKernelFftIm, inverse = false)
     }
 
     /**
@@ -377,6 +419,11 @@ class FmcwChirpProcessor(
     fun zeroBaseline(targetGen: Int): Int =
         pendingZeroGen.updateAndGet { prev -> maxOf(prev + 1, targetGen) }
 
+    /** Flag an external audio discontinuity (e.g., AudioTrack underrun) to re-anchor phase cleanly. */
+    fun markExternalGlitch() {
+        externalGlitchFlag.set(true)
+    }
+
     fun reset() {
         channelMagInit = false
         channelMagEma.fill(0.0)
@@ -395,11 +442,13 @@ class FmcwChirpProcessor(
         mainlobeResInit = false
         peakAmpEma = 0.0
         peakAmpEmaInit = false
+        consecutiveGlitchFrames = 0
         hasLastPhase = false
         lastWrappedPhase = 0.0
         unwrappedPhase = 0.0
         zeroBaselinePhase = Double.NaN
         appliedZeroGen = pendingZeroGen.get()
+        externalGlitchFlag.set(false)
         ringPrimed = false
     }
 
@@ -587,39 +636,14 @@ class FmcwChirpProcessor(
             mixIm[i] = (mixIm[i] - dcIm) * w
         }
 
-        // 5. Bidirectional Zoom-DFT centered at chirp midpoint t = T/2 (cancels integer-bin phase skew)
+        // 5. Bidirectional Zoom-DFT centered at chirp midpoint t = T/2 via exact O(L log L) Bluestein CZT
         val midIdx = 0.5 * (frameSamples - 1)
         val invFs = 1.0 / sampleRateHz
+        evaluateZoomCzt(conjugateInput = false, outRe = curPosRe, outIm = curPosIm)
+        evaluateZoomCzt(conjugateInput = true, outRe = curNegRe, outIm = curNegIm)
         for (b in 0 until zoomCount) {
-            val f = zoomMinHz + b * zoomStepHz
-            val dOmega = TWO_PI * f * invFs
-            // Evaluate both +f and -f simultaneously via cos/sin recurrence
-            var sPosRe = 0.0; var sPosIm = 0.0
-            var sNegRe = 0.0; var sNegIm = 0.0
-            val startAngle = -dOmega * midIdx
-            var c = cos(startAngle)
-            var s = sin(startAngle)
-            val stepC = cos(dOmega)
-            val stepS = sin(dOmega)
-            for (n in 0 until frameSamples) {
-                val xr = mixRe[n]
-                val xi = mixIm[n]
-                // +f bin: multiply by e^{-j omega (n - mid)} = (c - j s)
-                sPosRe += xr * c + xi * s
-                sPosIm += xi * c - xr * s
-                // -f bin: multiply by e^{+j omega (n - mid)} = (c + j s)
-                sNegRe += xr * c - xi * s
-                sNegIm += xi * c + xr * s
-
-                val nextC = c * stepC - s * stepS
-                s = s * stepC + c * stepS
-                c = nextC
-            }
-            curPosRe[b] = sPosRe
-            curPosIm[b] = sPosIm
-            curNegRe[b] = sNegRe
-            curNegIm[b] = sNegIm
-
+            val sPosRe = curPosRe[b]; val sPosIm = curPosIm[b]
+            val sNegRe = curNegRe[b]; val sNegIm = curNegIm[b]
             val pPos = sPosRe * sPosRe + sPosIm * sPosIm
             val pNeg = sNegRe * sNegRe + sNegIm * sNegIm
             if (!specAvgInit) {
@@ -731,6 +755,7 @@ class FmcwChirpProcessor(
             mainlobeResInit = false
             peakAmpEma = 0.0
             peakAmpEmaInit = false
+            consecutiveGlitchFrames = 0
         }
         lastPolaritySet = true
         lastRightIsFar = rightIsFar
@@ -776,17 +801,12 @@ class FmcwChirpProcessor(
 
         // 9. Midpoint isolated air-borne peak phase tracking (cancels 0 Hz structure-borne leakage
         //    and distant multipath while providing <0.05 K relative deltaT resolution!)
+        val extGlitch = externalGlitchFlag.getAndSet(false)
         val targetZeroGen = pendingZeroGen.get()
         if (isLocked) {
             val curPeakAmp = hypot(activeCurRe[peakIdx], activeCurIm[peakIdx])
-            val ampJump = peakAmpEmaInit && peakAmpEma > 1e-9 &&
+            val ampJump = !extGlitch && peakAmpEmaInit && peakAmpEma > 1e-9 &&
                 (abs(curPeakAmp - peakAmpEma) / peakAmpEma) > MAX_PEAK_AMP_REL_JUMP
-            if (!peakAmpEmaInit) {
-                peakAmpEma = curPeakAmp
-                peakAmpEmaInit = true
-            } else {
-                peakAmpEma += PEAK_AMP_EMA_ALPHA * (curPeakAmp - peakAmpEma)
-            }
 
             // Evaluate isolated peak complex phase with consistent sign convention (dphi > 0 when T rises):
             // Both polarities yield signedPhase = -2*pi*f_c*dt + 2*pi*f_d*(fracOffset/fs), so
@@ -796,24 +816,51 @@ class FmcwChirpProcessor(
             val syncCorr = TWO_PI * rawBeatHz * (fracOffset / sampleRateHz)
             val wrapped = CramerAcoustics.wrapPhaseRad(signedPhase - syncCorr)
 
+            if (!peakAmpEmaInit) {
+                peakAmpEma = curPeakAmp
+                peakAmpEmaInit = true
+            }
+
             if (!hasLastPhase) {
                 lastWrappedPhase = wrapped
                 unwrappedPhase = wrapped
                 hasLastPhase = true
+                consecutiveGlitchFrames = 0
+            } else if (extGlitch) {
+                // Permanent clock offset (e.g., AudioTrack underrun): re-anchor immediately without step
+                lastWrappedPhase = wrapped
+                peakAmpEma += PEAK_AMP_EMA_ALPHA * (curPeakAmp - peakAmpEma)
+                consecutiveGlitchFrames = 0
             } else {
                 val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                if (!ampJump && abs(rawDiff) <= MAX_PHASE_STEP_RAD) {
+                val phaseJump = abs(rawDiff) > MAX_PHASE_STEP_RAD
+                if (ampJump || phaseJump) {
+                    consecutiveGlitchFrames++
+                    if (consecutiveGlitchFrames >= PERSISTENT_GLITCH_REANCHOR_FRAMES) {
+                        // Sustained amplitude/phase shift: adopt new steady-state baseline with zero step
+                        consecutiveGlitchFrames = 0
+                        peakAmpEma = curPeakAmp
+                        lastWrappedPhase = wrapped
+                    }
+                    // Transient glitch (< 5 frames): hold peakAmpEma and lastWrappedPhase unchanged
+                    // so returning to normal on the next frame introduces zero permanent phase bias.
+                } else {
+                    consecutiveGlitchFrames = 0
+                    peakAmpEma += PEAK_AMP_EMA_ALPHA * (curPeakAmp - peakAmpEma)
                     unwrappedPhase += rawDiff
+                    lastWrappedPhase = wrapped
                 }
-                lastWrappedPhase = wrapped
             }
             if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
                 zeroBaselinePhase = unwrappedPhase
                 appliedZeroGen = targetZeroGen
             }
-        } else if (appliedZeroGen != targetZeroGen) {
-            zeroBaselinePhase = Double.NaN
-            appliedZeroGen = targetZeroGen
+        } else {
+            consecutiveGlitchFrames = 0
+            if (appliedZeroGen != targetZeroGen) {
+                zeroBaselinePhase = Double.NaN
+                appliedZeroGen = targetZeroGen
+            }
         }
 
         val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
@@ -884,6 +931,47 @@ class FmcwChirpProcessor(
             multipathDetected = multipathDetected,
             multipathScoreHz = if (band == ChirpBand.WIDE) multipathDivEmaHz else 0.0
         )
+    }
+
+    /**
+     * Exact midpoint-referenced Zoom-DFT via Bluestein's Chirp-Z Transform in O(L log L).
+     * Passing [conjugateInput] = true computes the negative-frequency spectrum via conjugation identity.
+     */
+    private fun evaluateZoomCzt(
+        conjugateInput: Boolean,
+        outRe: DoubleArray,
+        outIm: DoubleArray
+    ) {
+        cztWorkRe.fill(0.0)
+        cztWorkIm.fill(0.0)
+        for (n in 0 until frameSamples) {
+            val xr = mixRe[n]
+            val xi = if (conjugateInput) -mixIm[n] else mixIm[n]
+            val wr = cztInWRe[n]
+            val wi = cztInWIm[n]
+            cztWorkRe[n] = xr * wr - xi * wi
+            cztWorkIm[n] = xr * wi + xi * wr
+        }
+        Radix2Fft.transform(cztWorkRe, cztWorkIm, inverse = false)
+        for (k in 0 until cztFftLen) {
+            val ar = cztWorkRe[k]
+            val ai = cztWorkIm[k]
+            val kr = cztKernelFftRe[k]
+            val ki = cztKernelFftIm[k]
+            cztWorkRe[k] = ar * kr - ai * ki
+            cztWorkIm[k] = ar * ki + ai * kr
+        }
+        Radix2Fft.transform(cztWorkRe, cztWorkIm, inverse = true)
+        for (b in 0 until zoomCount) {
+            val ar = cztWorkRe[b]
+            val ai = cztWorkIm[b]
+            val wr = cztOutWRe[b]
+            val wi = cztOutWIm[b]
+            val yr = ar * wr - ai * wi
+            val yi = ar * wi + ai * wr
+            outRe[b] = yr
+            outIm[b] = if (conjugateInput) -yi else yi
+        }
     }
 
     /**

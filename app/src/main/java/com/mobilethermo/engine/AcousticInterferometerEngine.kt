@@ -25,6 +25,7 @@ import com.mobilethermo.physics.LockInDemodulator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
@@ -115,7 +116,12 @@ class AcousticInterferometerEngine(private val context: Context) {
         private val EXTERNAL_OUTPUT_TYPES: Set<Int> = buildSet {
             add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
             add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
+            add(AudioDeviceInfo.TYPE_LINE_ANALOG)
+            add(AudioDeviceInfo.TYPE_LINE_DIGITAL)
+            add(AudioDeviceInfo.TYPE_AUX_LINE)
+            add(AudioDeviceInfo.TYPE_HDMI)
             add(AudioDeviceInfo.TYPE_USB_DEVICE)
+            add(AudioDeviceInfo.TYPE_USB_ACCESSORY)
             add(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
             add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -159,6 +165,9 @@ class AcousticInterferometerEngine(private val context: Context) {
     @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 19_000.0)
     @Volatile private var fmcwProcessor = FmcwChirpProcessor(sampleRateHz = 48_000, band = ChirpBand.SILENT)
     private val lifecycleLock = ReentrantLock()
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MT-AudioLifecycle").apply { isDaemon = true }
+    }
     private var callbackThread: HandlerThread? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
@@ -172,7 +181,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (running.get()) {
-                stopInternal(Status.IDLE)
+                stopAsync(Status.IDLE)
             }
         }
     }
@@ -271,8 +280,23 @@ class AcousticInterferometerEngine(private val context: Context) {
                 sweepRequested.set(true)
             }
         } else {
-            start(sweepFirst = true)
+            startAsync(sweepFirst = true)
         }
+    }
+
+    /** Reset FMCW spectral/beat EMAs on the audio RX thread (used when restarting WIDE calibration). */
+    fun requestFmcwReset() {
+        if (running.get() && txModeFmcw) {
+            fmcwReinitRequested.set(true)
+        }
+    }
+
+    /** Fast non-blocking preflight check suitable for UI-thread validation before async audio startup. */
+    fun preflightStatus(): Status? = when {
+        !hasRecordPermission() -> Status.PERMISSION_DENIED
+        isExternalOutputConnected() -> Status.HEADPHONES_BLOCKED
+        audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 -> Status.MUTED
+        else -> null
     }
 
     fun hasRecordPermission(): Boolean =
@@ -281,6 +305,37 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     fun notifyPermissionDenied() {
         _reading.value = AcousticReading(status = Status.PERMISSION_DENIED, chirpBand = activeChirpBand)
+    }
+
+    fun notifyStatus(status: Status) {
+        _reading.value = AcousticReading(status = status, chirpBand = activeChirpBand)
+    }
+
+    /** Serialized off-main-thread start so native AudioRecord/AudioTrack probing never stalls the UI. */
+    fun startAsync(sweepFirst: Boolean = true, onComplete: ((Boolean) -> Unit)? = null) {
+        val preflight = preflightStatus()
+        if (preflight != null) {
+            _reading.value = AcousticReading(status = preflight, chirpBand = activeChirpBand)
+            onComplete?.invoke(false)
+            return
+        }
+        runCatching {
+            lifecycleExecutor.execute {
+                val ok = start(sweepFirst)
+                onComplete?.invoke(ok)
+            }
+        }.onFailure {
+            onComplete?.invoke(false)
+        }
+    }
+
+    /** Serialized off-main-thread stop so thread joins never block onStop() or UI taps. */
+    fun stopAsync(finalStatus: Status = Status.IDLE) {
+        runCatching {
+            lifecycleExecutor.execute {
+                stopInternal(finalStatus)
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -449,6 +504,7 @@ class AcousticInterferometerEngine(private val context: Context) {
 
     fun release() {
         stopInternal(Status.IDLE)
+        lifecycleExecutor.shutdown()
     }
 
     private fun stopInternal(finalStatus: Status) {
@@ -518,8 +574,8 @@ class AcousticInterferometerEngine(private val context: Context) {
         val rx = rxThread
         txThread = null
         rxThread = null
-        if (tx != null && tx != currentThread) runCatching { tx.join(500) }
-        if (rx != null && rx != currentThread) runCatching { rx.join(500) }
+        if (tx != null && tx != currentThread) runCatching { tx.join(800) }
+        if (rx != null && rx != currentThread) runCatching { rx.join(800) }
 
         runCatching { tr?.release() }
         runCatching { rec?.release() }
@@ -676,10 +732,19 @@ class AcousticInterferometerEngine(private val context: Context) {
                     }
                     ReadAction.OK -> consecutiveZeroReads = 0
                 }
+                if (!running.get()) return
 
                 val effPathM = effectivePathLengthM()
+                val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)
+                val hadUnderrun = curUnderruns != lastUnderrunCount
+                if (hadUnderrun) {
+                    lastUnderrunCount = curUnderruns
+                }
                 if (isStereoStream && txModeFmcw && activeCaptureMode == CaptureMode.DUAL_MIC) {
                     val proc = fmcwProcessor
+                    if (hadUnderrun) {
+                        proc.markExternalGlitch()
+                    }
                     val res = proc.pushStereoPcm16(
                         interleavedPcm = rawBuf,
                         sampleCount = readCount,
@@ -689,6 +754,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                         rhFraction = rhFraction,
                         pressurePa = pressurePa
                     )
+                    if (!running.get()) return
 
                     if (!res.stereoSeparated) {
                         consecutiveDupStereoBlocks++
@@ -707,6 +773,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                     if (settleBlocks > 0) {
                         settleBlocks--
                         if (settleBlocks == 0) proc.zeroBaseline(zeroGenCounter.incrementAndGet())
+                        if (!running.get()) return
                         _reading.value = AcousticReading(
                             status = Status.SETTLING,
                             carrierFreqHz = proc.band.centerFreqHz,
@@ -736,6 +803,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                         rhFraction = rhFraction,
                         pressurePa = pressurePa
                     )
+                    if (!running.get()) return
 
                     _reading.value = AcousticReading(
                         status = if (res.isLocked) Status.LOCKED else Status.SETTLING,
@@ -759,9 +827,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                 }
 
                 // Single-mic CW fallback path
-                val curUnderruns = runCatching { audioTrack?.underrunCount ?: lastUnderrunCount }.getOrDefault(lastUnderrunCount)
-                if (curUnderruns != lastUnderrunCount) {
-                    lastUnderrunCount = curUnderruns
+                if (hadUnderrun) {
                     demodulator.markExternalGlitch()
                 }
                 val res = if (isStereoStream) {
@@ -771,10 +837,12 @@ class AcousticInterferometerEngine(private val context: Context) {
                 } else {
                     demodulator.processPcm16(rawBuf, readCount)
                 }
+                if (!running.get()) return
 
                 if (settleBlocks > 0) {
                     settleBlocks--
                     if (settleBlocks == 0) demodulator.zeroBaseline(zeroGenCounter.incrementAndGet())
+                    if (!running.get()) return
                     _reading.value = AcousticReading(
                         status = Status.SETTLING,
                         carrierFreqHz = activeFreqHz,
@@ -799,6 +867,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                     rhFraction = rhFraction,
                     pressurePa = pressurePa
                 )
+                if (!running.get()) return
 
                 _reading.value = AcousticReading(
                     status = if (res.isLocked) Status.LOCKED else Status.SETTLING,

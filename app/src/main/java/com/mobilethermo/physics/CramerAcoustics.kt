@@ -322,6 +322,7 @@ class LockInDemodulator(
 
     companion object {
         private const val TWO_PI = 2.0 * PI
+        private const val PERSISTENT_GLITCH_REANCHOR_FRAMES = 5
     }
 
     var carrierFreqHz: Double = carrierHz
@@ -357,6 +358,7 @@ class LockInDemodulator(
     private val iqAlpha = 0.35
     private val magAlpha = 0.15
     private val maxRelativeMagJump = 0.35
+    private var consecutiveTransientGlitches = 0
 
     fun setCarrierFreq(freqHz: Double) {
         carrierFreqHz = freqHz
@@ -392,6 +394,7 @@ class LockInDemodulator(
         emaQ = 0.0
         emaMag = 0.0
         emaInit = false
+        consecutiveTransientGlitches = 0
     }
 
     private fun getHannWindow(n: Int): DoubleArray {
@@ -415,36 +418,61 @@ class LockInDemodulator(
     ): FrameResult {
         val locked = snrDb.isFinite() && snrDb >= minSnrDb && rawMag > 1e-6
 
-        var glitchRejected = externalGlitchFlag.getAndSet(false)
+        val extGlitch = externalGlitchFlag.getAndSet(false)
+        var glitchRejected = extGlitch
         val targetZeroGen = pendingZeroGen.get()
         if (locked) {
-            val magJump = emaInit && emaMag > 1e-6 && (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
-            if (magJump) glitchRejected = true
+            val magJump = !extGlitch && emaInit && emaMag > 1e-6 &&
+                (abs(rawMag - emaMag) / emaMag) > maxRelativeMagJump
 
-            if (!emaInit || glitchRejected) {
+            if (extGlitch || !emaInit) {
+                // First locked frame or permanent clock shift (AudioTrack underrun): re-anchor immediately
+                consecutiveTransientGlitches = 0
                 emaI = rawI
                 emaQ = rawQ
                 emaMag = if (!emaInit) rawMag else (emaMag + magAlpha * (rawMag - emaMag))
                 emaInit = true
-            } else {
-                emaI += iqAlpha * (rawI - emaI)
-                emaQ += iqAlpha * (rawQ - emaQ)
-                emaMag += magAlpha * (rawMag - emaMag)
-            }
-            val wrapped = atan2(emaQ, emaI)
-            if (!hasLastPhase) {
-                lastWrappedPhase = wrapped
-                unwrappedPhase = wrapped
-                hasLastPhase = true
-            } else {
-                val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                if (glitchRejected || abs(rawDiff) > maxPhaseStepRad) {
-                    // Reject underrun/multipath phase discontinuity instead of baking in a permanent step
-                    glitchRejected = true
+                val wrapped = atan2(emaQ, emaI)
+                if (!hasLastPhase) {
                     lastWrappedPhase = wrapped
+                    unwrappedPhase = wrapped
+                    hasLastPhase = true
                 } else {
-                    unwrappedPhase += rawDiff
                     lastWrappedPhase = wrapped
+                }
+            } else {
+                val candI = emaI + iqAlpha * (rawI - emaI)
+                val candQ = emaQ + iqAlpha * (rawQ - emaQ)
+                val candWrapped = atan2(candQ, candI)
+                val rawDiff = if (hasLastPhase) CramerAcoustics.wrapPhaseRad(candWrapped - lastWrappedPhase) else 0.0
+                val phaseJump = hasLastPhase && abs(rawDiff) > maxPhaseStepRad
+
+                if (magJump || phaseJump) {
+                    glitchRejected = true
+                    consecutiveTransientGlitches++
+                    if (consecutiveTransientGlitches >= PERSISTENT_GLITCH_REANCHOR_FRAMES) {
+                        // Sustained environment/volume change: adopt new baseline cleanly without stepping phase
+                        consecutiveTransientGlitches = 0
+                        emaI = rawI
+                        emaQ = rawQ
+                        emaMag = rawMag
+                        lastWrappedPhase = atan2(emaQ, emaI)
+                    }
+                    // Transient multipath/amplitude glitch (< 5 frames): hold emaI/emaQ/emaMag and
+                    // lastWrappedPhase unchanged so recovery to the clean carrier adds zero permanent bias.
+                } else {
+                    consecutiveTransientGlitches = 0
+                    emaI = candI
+                    emaQ = candQ
+                    emaMag += magAlpha * (rawMag - emaMag)
+                    if (!hasLastPhase) {
+                        lastWrappedPhase = candWrapped
+                        unwrappedPhase = candWrapped
+                        hasLastPhase = true
+                    } else {
+                        unwrappedPhase += rawDiff
+                        lastWrappedPhase = candWrapped
+                    }
                 }
             }
             if (appliedZeroGen != targetZeroGen || zeroBaselinePhase.isNaN()) {
@@ -452,6 +480,7 @@ class LockInDemodulator(
                 appliedZeroGen = targetZeroGen
             }
         } else {
+            consecutiveTransientGlitches = 0
             if (appliedZeroGen != targetZeroGen) {
                 zeroBaselinePhase = Double.NaN
                 appliedZeroGen = targetZeroGen

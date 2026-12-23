@@ -204,10 +204,12 @@ fun DualTraceWaveformCard(
                 fillPath.reset()
                 snrPath.reset()
 
-                var firstDelta = true
-                var firstSnr = true
-                var lastDeltaX = 0f
-                var firstDeltaX = 0f
+                var inDeltaSeg = false
+                var hasAnyDelta = false
+                var segStartX = 0f
+                var segLastX = 0f
+                var inSnrSeg = false
+                var hasAnySnr = false
 
                 for (p in visible) {
                     val x = (((p.timestampMs - startTs).toFloat() / spanMs) * w).coerceIn(0f, w)
@@ -215,17 +217,23 @@ fun DualTraceWaveformCard(
                     if (v.isFinite()) {
                         val normY = (v / maxAbs).toFloat().coerceIn(-1f, 1f)
                         val y = midY - normY * midY
-                        if (firstDelta) {
+                        if (!inDeltaSeg) {
                             deltaPath.moveTo(x, y)
                             fillPath.moveTo(x, midY)
                             fillPath.lineTo(x, y)
-                            firstDeltaX = x
-                            firstDelta = false
+                            segStartX = x
+                            inDeltaSeg = true
+                            hasAnyDelta = true
                         } else {
                             deltaPath.lineTo(x, y)
                             fillPath.lineTo(x, y)
                         }
-                        lastDeltaX = x
+                        segLastX = x
+                    } else if (inDeltaSeg) {
+                        fillPath.lineTo(segLastX, midY)
+                        fillPath.lineTo(segStartX, midY)
+                        fillPath.close()
+                        inDeltaSeg = false
                     }
 
                     val s = p.snrDb
@@ -233,17 +241,26 @@ fun DualTraceWaveformCard(
                         val snrSpan = max(1.0, snrMax - snrMin)
                         val sNorm = ((s - snrMin) / snrSpan).toFloat().coerceIn(0f, 1f)
                         val sy = h - (sNorm * h)
-                        if (firstSnr) {
+                        if (!inSnrSeg) {
                             snrPath.moveTo(x, sy)
-                            firstSnr = false
+                            inSnrSeg = true
+                            hasAnySnr = true
                         } else {
                             snrPath.lineTo(x, sy)
                         }
+                    } else {
+                        inSnrSeg = false
                     }
                 }
 
+                if (inDeltaSeg) {
+                    fillPath.lineTo(segLastX, midY)
+                    fillPath.lineTo(segStartX, midY)
+                    fillPath.close()
+                }
+
                 // SNR secondary trace
-                if (!firstSnr) {
+                if (hasAnySnr) {
                     drawPath(
                         path = snrPath,
                         color = ThermoColors.SnrTrace,
@@ -252,11 +269,7 @@ fun DualTraceWaveformCard(
                 }
 
                 // Delta-T primary trace + symmetric zero-centered gradient fill
-                if (!firstDelta) {
-                    fillPath.lineTo(lastDeltaX, midY)
-                    fillPath.lineTo(firstDeltaX, midY)
-                    fillPath.close()
-
+                if (hasAnyDelta) {
                     drawPath(
                         path = fillPath,
                         brush = Brush.verticalGradient(

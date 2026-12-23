@@ -388,4 +388,30 @@ class SensorFusionTest {
         // Raw unanchored sum would be 22.0 + 40 * 0.25 = 32.0 C; soft RC pullback must limit runaway
         assertTrue("Expected soft RC pullback below 30.0 C, got ${out.ambientEstimateC}", out.ambientEstimateC < 30.0)
     }
+
+    @Test
+    fun fusion_disabledBatteryWithoutCrossCheckDoesNotFalseConflictWithWideFmcw() {
+        val filter = SensorFusionFilter()
+        var out = filter.update(
+            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 26.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 2.0, isDualMicDifferential = true,
+            acousticAbsoluteC = 22.0, acousticAbsVarianceC2 = 0.64,
+            batteryCrossCheckAmbC = Double.NaN
+        )
+        repeat(4) {
+            out = filter.update(
+                dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 26.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 2.5, isDualMicDifferential = true,
+                acousticAbsoluteC = 22.0, acousticAbsVarianceC2 = 0.64,
+                batteryCrossCheckAmbC = Double.NaN
+            )
+        }
+        assertFalse("Disabled charging battery must not falsely conflict with clean WIDE FMCW", out.sensorConflict)
+        assertEquals(22.0, out.ambientEstimateC, 0.2)
+        assertTrue("Confidence should not be conflict-capped when BATT is OFF, got ${out.confidence0to100}", out.confidence0to100 > 60)
+    }
 }

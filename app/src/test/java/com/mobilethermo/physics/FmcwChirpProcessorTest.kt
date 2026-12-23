@@ -535,6 +535,31 @@ class FmcwChirpProcessorTest {
             glitch.deltaPhaseFromZeroRad,
             0.05
         )
+
+        // Subsequent clean frames after the transient disturbance must remain at 0 (no rebound step bias!)
+        var postGlitch = glitch
+        repeat(5) {
+            postGlitch = proc.pushStereoBlock(
+                combineWeighted(0.70 to nearAir),
+                combineWeighted(0.35 to farAir),
+                nominalPathLengthM = trueD
+            )
+        }
+        assertEquals(
+            "Clean recovery after transient amplitude/phase glitch must introduce zero permanent bias",
+            0.0,
+            postGlitch.deltaPhaseFromZeroRad,
+            0.05
+        )
+
+        // External audio underrun re-anchors immediately to a shifted steady-state phase with zero step
+        proc.markExternalGlitch()
+        val underrunRes = proc.pushStereoBlock(
+            combineWeighted(0.70 to nearAir),
+            combineWeighted(0.35 to disturbedFar),
+            nominalPathLengthM = trueD
+        )
+        assertEquals(0.0, underrunRes.deltaPhaseFromZeroRad, 0.05)
     }
 
     @Test

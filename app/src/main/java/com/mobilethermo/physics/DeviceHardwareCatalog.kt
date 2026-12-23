@@ -288,22 +288,22 @@ object DeviceHardwareCatalog {
     private val modelCodePrefixMap: Map<String, ModelCodeMapping> = mapOf(
         // Samsung S-series
         "SM-S938" to ModelCodeMapping("samsung_galaxy_s25_ultra", "Galaxy S25 Ultra"),
-        "SM-S936" to ModelCodeMapping("samsung_galaxy_s25", "Galaxy S25+"),
-        "SM-S931" to ModelCodeMapping("samsung_galaxy_s25", "Galaxy S25+"),
+        "SM-S936" to ModelCodeMapping("samsung_galaxy_s25_plus", "Galaxy S25+"),
+        "SM-S931" to ModelCodeMapping("samsung_galaxy_s25", "Galaxy S25"),
         "SM-S721" to ModelCodeMapping("samsung_galaxy_s24_fe", "Galaxy S24 FE"),
         "SM-S928" to ModelCodeMapping("samsung_galaxy_s24_ultra", "Galaxy S24 Ultra"),
-        "SM-S926" to ModelCodeMapping("samsung_galaxy_s24", "Galaxy S24+"),
-        "SM-S921" to ModelCodeMapping("samsung_galaxy_s24", "Galaxy S24+"),
+        "SM-S926" to ModelCodeMapping("samsung_galaxy_s24_plus", "Galaxy S24+"),
+        "SM-S921" to ModelCodeMapping("samsung_galaxy_s24", "Galaxy S24"),
         "SM-S918" to ModelCodeMapping("samsung_galaxy_s23_ultra", "Galaxy S23 Ultra"),
-        "SM-S916" to ModelCodeMapping("samsung_galaxy_s23", "Galaxy S23+"),
-        "SM-S911" to ModelCodeMapping("samsung_galaxy_s23", "Galaxy S23+"),
+        "SM-S916" to ModelCodeMapping("samsung_galaxy_s23_plus", "Galaxy S23+"),
+        "SM-S911" to ModelCodeMapping("samsung_galaxy_s23", "Galaxy S23"),
         "SM-S711" to ModelCodeMapping("samsung_galaxy_s23_fe", "Galaxy S23 FE"),
         "SM-S908" to ModelCodeMapping("samsung_galaxy_s22_ultra", "Galaxy S22 Ultra"),
-        "SM-S906" to ModelCodeMapping("samsung_galaxy_s22", "Galaxy S22+"),
-        "SM-S901" to ModelCodeMapping("samsung_galaxy_s22", "Galaxy S22+"),
+        "SM-S906" to ModelCodeMapping("samsung_galaxy_s22_plus", "Galaxy S22+"),
+        "SM-S901" to ModelCodeMapping("samsung_galaxy_s22", "Galaxy S22"),
         "SM-G998" to ModelCodeMapping("samsung_galaxy_s21_ultra_5g", "Galaxy S21 Ultra 5G"),
-        "SM-G996" to ModelCodeMapping("samsung_galaxy_s21_5g", "Galaxy S21+ 5G"),
-        "SM-G991" to ModelCodeMapping("samsung_galaxy_s21_5g", "Galaxy S21+ 5G"),
+        "SM-G996" to ModelCodeMapping("samsung_galaxy_s21_plus_5g", "Galaxy S21+ 5G"),
+        "SM-G991" to ModelCodeMapping("samsung_galaxy_s21_5g", "Galaxy S21 5G"),
         "SM-G990" to ModelCodeMapping("samsung_galaxy_s21_fe_5g", "Galaxy S21 FE 5G"),
         // Samsung A-series (mix of stereo and mono-speaker!)
         "SM-A556" to ModelCodeMapping("samsung_galaxy_a55_5g", "Galaxy A55 5G"),
@@ -332,15 +332,15 @@ object DeviceHardwareCatalog {
         "23124RA7E" to ModelCodeMapping("redmi_note_13", "Redmi Note 13"),
         "2312DRAAB" to ModelCodeMapping("xiaomi_redmi_note_13_5g", "Redmi Note 13 5G", isMono = true),
         "2312DRA50" to ModelCodeMapping("xiaomi_redmi_note_13_pro_5g", "Redmi Note 13 Pro 5G"),
-        "23090RA98" to ModelCodeMapping("xiaomi_redmi_note_13_pro_5g", "Redmi Note 13 Pro 5G"),
+        "23090RA98" to ModelCodeMapping("xiaomi_redmi_note_13_pro_plus_5g", "Redmi Note 13 Pro+ 5G"),
         "23117RA68" to ModelCodeMapping("xiaomi_redmi_note_13_pro_4g", "Redmi Note 13 Pro 4G"),
         "24090RA29" to ModelCodeMapping("xiaomi_redmi_note_14_pro_5g", "Redmi Note 14 Pro 5G"),
-        "24094RAD4" to ModelCodeMapping("xiaomi_redmi_note_14_pro_5g", "Redmi Note 14 Pro 5G"),
+        "24094RAD4" to ModelCodeMapping("xiaomi_redmi_note_14_pro_plus_5g", "Redmi Note 14 Pro+ 5G"),
         "24115RA8E" to ModelCodeMapping("xiaomi_redmi_note_14_5g_india", "Redmi Note 14 5G"),
         "23021RAA2" to ModelCodeMapping("xiaomi_redmi_note_12_4g", "Redmi Note 12 4G", isMono = true),
         "23028RA60" to ModelCodeMapping("xiaomi_redmi_note_12_4g", "Redmi Note 12 4G", isMono = true),
         "22111317" to ModelCodeMapping("xiaomi_redmi_note_12_5g", "Redmi Note 12 5G", isMono = true),
-        "22101316" to ModelCodeMapping("xiaomi_redmi_note_12_pro_5g", "Redmi Note 12 Pro+ 5G"),
+        "22101316" to ModelCodeMapping("xiaomi_redmi_note_12_pro_5g", "Redmi Note 12 Pro 5G"),
         "23100RN82" to ModelCodeMapping("xiaomi_redmi_13c_5g", "Redmi 13C 5G", isMono = true),
         "23106RN0D" to ModelCodeMapping("xiaomi_redmi_13c_5g", "Redmi 13C 5G", isMono = true),
         "23124RN87" to ModelCodeMapping("xiaomi_redmi_13c_5g", "Redmi 13C 5G", isMono = true),
@@ -390,8 +390,8 @@ object DeviceHardwareCatalog {
         // Realme
         "RMX3851" to ModelCodeMapping("realme_gt_6", "Realme GT 6"),
         "RMX3853" to ModelCodeMapping("realme_gt_6t", "Realme GT 6T"),
-        "RMX3840" to ModelCodeMapping("realme_12_pro_5g", "Realme 12 Pro+ 5G"),
-        "RMX3867" to ModelCodeMapping("realme_12_5g", "Realme 12+ 5G"),
+        "RMX3840" to ModelCodeMapping("realme_12_pro_plus_5g", "Realme 12 Pro+ 5G"),
+        "RMX3867" to ModelCodeMapping("realme_12_plus_5g", "Realme 12+ 5G"),
         "RMX3890" to ModelCodeMapping("realme_c67_4g", "Realme C67 4G"),
         // Vivo / iQOO
         "V2415" to ModelCodeMapping("vivo_x200", "Vivo X200"),
@@ -577,7 +577,7 @@ object DeviceHardwareCatalog {
         return try {
             val root = JSONObject(json)
             val version = root.optInt("version", 1)
-            if (version > 1) return emptyList()
+            if (version != 1) return emptyList()
             val arr = root.optJSONArray("profiles") ?: return emptyList()
             val out = ArrayList<DeviceHardwareProfile>(arr.length())
             val seenIds = HashSet<String>(arr.length())

@@ -108,11 +108,58 @@ def classify_build(build_str: str) -> str:
     return "glass_plastic"
 
 
+CANONICAL_BRANDS = {
+    "asus": "ASUS",
+    "blu": "BLU",
+    "google": "Google",
+    "hmd": "HMD",
+    "honor": "Honor",
+    "htc": "HTC",
+    "huawei": "Huawei",
+    "infinix": "Infinix",
+    "iqoo": "iQOO",
+    "lenovo": "Lenovo",
+    "lg": "LG",
+    "meizu": "Meizu",
+    "motorola": "Motorola",
+    "nokia": "Nokia",
+    "nothing": "Nothing",
+    "oneplus": "OnePlus",
+    "oppo": "OPPO",
+    "poco": "POCO",
+    "realme": "Realme",
+    "redmi": "Redmi",
+    "samsung": "Samsung",
+    "sharp": "Sharp",
+    "sony": "Sony",
+    "tcl": "TCL",
+    "tecno": "Tecno",
+    "vivo": "Vivo",
+    "xiaomi": "Xiaomi",
+    "zte": "ZTE",
+    "zte nubia": "ZTE Nubia",
+}
+
+
+def canonicalize_brand(brand: str) -> str:
+    b = (brand or "").strip()
+    if not b:
+        return b
+    low = b.lower()
+    if low in CANONICAL_BRANDS:
+        return CANONICAL_BRANDS[low]
+    if b.islower():
+        return b.title()
+    return b
+
+
 def make_slug(brand: str, display_name: str) -> str:
     raw = display_name.lower()
     b = brand.lower()
     if not raw.startswith(b):
         raw = f"{b}_{raw}"
+    # Preserve "+" variants (e.g. Galaxy S24+ vs Galaxy S24, Pro+ vs Pro) so they never collide
+    raw = raw.replace("+", "_plus_")
     slug = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
     return slug[:64]
 
@@ -139,7 +186,9 @@ def normalize_key(brand: str, model: str) -> str:
     full = model.strip()
     if not full.lower().startswith(brand.lower()):
         full = f"{brand} {full}"
-    k = re.sub(r"[^a-z0-9]+", "", full.lower())
+    # Preserve "+" so Galaxy S24+ does not overwrite Galaxy S24 in catalog dict
+    full = full.lower().replace("+", "plus")
+    k = re.sub(r"[^a-z0-9]+", "", full)
     return k
 
 
@@ -154,6 +203,7 @@ def compute_physics(height_mm: float, stereo: bool, material: str, weight_g: flo
 
 
 def build_entry(brand: str, display_name: str, height_mm: float, stereo: bool, material: str, weight_g: float, forced_id: str = None):
+    brand = canonicalize_brand(brand)
     path_m, rth, tau = compute_physics(height_mm, stereo, material, weight_g)
     pid = forced_id or make_slug(brand, display_name)
     return {

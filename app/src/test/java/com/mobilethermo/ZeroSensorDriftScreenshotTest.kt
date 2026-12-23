@@ -35,6 +35,13 @@ class ZeroSensorDriftScreenshotTest {
         mkdirs()
     }
 
+    private fun waitUntil(timeoutMs: Long = 3_000L, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (!condition() && System.nanoTime() < deadline) {
+            Thread.sleep(50L)
+        }
+    }
+
     private fun captureScreenshot(filename: String, label: String, vm: MobileThermoViewModel) {
         composeRule.waitForIdle()
         val state = vm.uiState.value
@@ -63,9 +70,11 @@ class ZeroSensorDriftScreenshotTest {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             decorView.draw(canvas)
-            FileOutputStream(File(outDir, filename)).use { fos ->
+            val file = File(outDir, filename)
+            FileOutputStream(file).use { fos ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
+            file.deleteOnExit()
             bmp.recycle()
         }
     }
@@ -73,7 +82,7 @@ class ZeroSensorDriftScreenshotTest {
     @Test
     fun scenarioA_pureZeroSensorVm_failsClosedWithZeroFakeData() {
         val vm = ViewModelProvider(composeRule.activity)[MobileThermoViewModel::class.java]
-        Thread.sleep(700)
+        waitUntil(2_500L) { vm.uiState.value.samples.isNotEmpty() }
         captureScreenshot("A_01_zero_sensor.png", "A zero-sensor", vm)
 
         val flags = composeRule.activity.window.attributes.flags
@@ -109,7 +118,10 @@ class ZeroSensorDriftScreenshotTest {
         app.sendStickyBroadcast(batteryIntent)
         Shadows.shadowOf(app.mainLooper).idle()
 
-        Thread.sleep(1_200)
+        waitUntil(3_000L) {
+            val s = vm.uiState.value
+            s.batteryTempC.isFinite() && s.ambientTempC.isFinite() && s.samples.size >= 2
+        }
         captureScreenshot("B_01_static_battery.png", "B static-battery", vm)
 
         val state = vm.uiState.value
@@ -159,5 +171,12 @@ class ZeroSensorDriftScreenshotTest {
         assertEquals(22.5, anchored.referenceTempC, 1e-4)
         assertEquals(22.5, anchored.ambientTempC, 0.1)
         assertTrue("SET REF should persist ref_temp_c", prefs.contains("ref_temp_c_$profileId"))
+
+        // 3. CLEAR must also reset fusionFilter so the cleared reference anchor does not stick on HUD
+        vm.clearCalibration()
+        val cleared = vm.uiState.value
+        assertTrue("CLEAR must wipe referenceTempC", cleared.referenceTempC.isNaN())
+        assertTrue("CLEAR with BATT OFF must wipe stale anchored ambientTempC", cleared.ambientTempC.isNaN())
+        assertFalse("CLEAR must remove persisted ref_temp_c", prefs.contains("ref_temp_c_$profileId"))
     }
 }
