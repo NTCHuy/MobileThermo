@@ -196,22 +196,36 @@ class ThermalRcModelTest {
     }
 
     @Test
-    fun batteryReadingGuard_restartsAfterStaleCachedValueAndIgnoresSingleGlitch() {
+    fun batteryReadingGuard_newestReadingAlwaysWins() {
+        // A Redmi Note 13 delivers an old 35.8 C and right after it the true value. The first test APK rejected the
+        // second one and kept showing 35.8 C.
+        for (withSequence in listOf(true, false)) {
+            val guard = BatteryReadingGuard()
+            fun check(sec: Double, tempC: Double, sequence: Int) =
+                guard.check(sec, tempC, if (withSequence) sequence else BatteryReadingGuard.NO_SEQUENCE)
+            assertEquals(BatteryReadingGuard.Verdict.ACCEPT, check(0.0, 35.8, 12))
+            assertEquals(BatteryReadingGuard.Verdict.RESTART, check(0.01, 26.3, 4_810))
+            assertEquals(BatteryReadingGuard.Verdict.ACCEPT, check(83.0, 26.0, 4_811))
+            assertEquals(BatteryReadingGuard.Verdict.ACCEPT, check(147.0, 25.8, 4_812))
+            // Fast charging warms by 2 C per minute and must not restart anything
+            assertEquals(BatteryReadingGuard.Verdict.ACCEPT, check(207.0, 27.8, 4_813))
+            // Even an implausible new reading is used at once
+            assertEquals(BatteryReadingGuard.Verdict.RESTART, check(208.0, 40.0, 4_814))
+        }
+    }
+
+    @Test
+    fun batteryReadingGuard_ignoresOldReadingDeliveredAfterNewOne() {
         val guard = BatteryReadingGuard()
-        // Values recorded on a Redmi Note 13: cached 35.8 C, first real reading 26.3 C half a second later
-        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(0.0, 35.8, isCached = true))
-        assertEquals(BatteryReadingGuard.Verdict.RESTART, guard.check(0.5, 26.3, isCached = false))
-        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(83.0, 26.0, isCached = false))
-        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(147.0, 25.8, isCached = false))
-        // One odd reading is ignored, a repeated one is believed
-        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(150.0, 45.0, isCached = false))
-        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(211.0, 25.7, isCached = false))
-        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(212.0, 40.0, isCached = false))
-        assertEquals(BatteryReadingGuard.Verdict.RESTART, guard.check(213.0, 40.1, isCached = false))
-        // Fast charging warms by 2 C per minute and must pass
-        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(273.0, 42.1, isCached = false))
-        // A stale cached value after a short pause must not replace good readings
-        assertEquals(BatteryReadingGuard.Verdict.HOLD, guard.check(275.0, 30.0, isCached = true))
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(0.0, 26.3, 4_810))
+        assertEquals(BatteryReadingGuard.Verdict.OUTDATED, guard.check(0.01, 35.8, 12))
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(64.0, 26.2, 4_811))
+        // A repeated delivery of the current update is fine
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, guard.check(65.0, 26.2, 4_811))
+        // The old reading that differs only a little must not become the starting point either
+        val close = BatteryReadingGuard()
+        assertEquals(BatteryReadingGuard.Verdict.ACCEPT, close.check(0.0, 27.5, 12))
+        assertEquals(BatteryReadingGuard.Verdict.RESTART, close.check(0.01, 26.3, 4_810))
     }
 
     @Test

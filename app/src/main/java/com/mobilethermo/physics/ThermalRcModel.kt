@@ -11,9 +11,12 @@ enum class DeviceMotionRegime { STATIONARY_FLAT, HELD_IN_HAND, IN_MOTION }
 enum class BatteryStability { OFF, SETTLING, LOCKED }
 
 /**
- * Decides whether a battery-temperature broadcast can be believed. The value Android hands out at registration
- * is the last one it broadcast, which can be hours old (a Redmi Note 13 gave 35.8 C, then 26.3 C half a second
- * later). A battery cannot change that fast, so the older value was wrong and everything built on it must restart.
+ * Orders battery-temperature broadcasts and detects when an earlier one was wrong.
+ *
+ * Android 15 can keep two stored battery broadcasts and delivers both when an app registers. One of them can be
+ * hours old: a Redmi Note 13 always delivers 35.8 C first and the true 26.3 C right after it. The newest reading
+ * therefore always wins, whatever it says. If it is too far from the previous one for a real battery, the previous
+ * one was wrong and everything built on it must restart.
  */
 class BatteryReadingGuard {
     enum class Verdict {
@@ -22,45 +25,43 @@ class BatteryReadingGuard {
         /** Accept this reading, but discard every estimate derived from earlier ones. */
         RESTART,
 
-        /** Implausible jump away from good readings: keep the previous value until a second reading confirms it. */
-        HOLD
+        /** This broadcast is older than the one already in use. */
+        OUTDATED
+    }
+
+    companion object {
+        const val NO_SEQUENCE = -1
+        private const val CONFIRM_AFTER_SEC = 5.0
     }
 
     private var lastC = Double.NaN
     private var lastSec = Double.NaN
-    private var provisional = true
-    private var candidateC = Double.NaN
+    private var lastSequence = NO_SEQUENCE
+    private var confirmed = false
 
     fun reset() {
         lastC = Double.NaN
         lastSec = Double.NaN
-        provisional = true
-        candidateC = Double.NaN
+        lastSequence = NO_SEQUENCE
+        confirmed = false
     }
 
-    /** [isCached] marks the stored value Android returns at registration rather than a new measurement. */
-    fun check(elapsedSec: Double, tempC: Double, isCached: Boolean): Verdict {
-        if (!tempC.isFinite()) return Verdict.HOLD
-        if (lastC.isNaN()) return accept(elapsedSec, tempC, isCached, Verdict.ACCEPT)
+    /** [sequence] is Android's running number of battery updates, or [NO_SEQUENCE] when the phone does not send it. */
+    fun check(elapsedSec: Double, tempC: Double, sequence: Int = NO_SEQUENCE): Verdict {
+        if (sequence != NO_SEQUENCE && lastSequence != NO_SEQUENCE && sequence < lastSequence) return Verdict.OUTDATED
         val dt = (elapsedSec - lastSec).coerceIn(0.0, 600.0)
-        val allowed = if (provisional) 0.7 + 0.02 * dt else 1.5 + 0.05 * dt
-        return when {
-            abs(tempC - lastC) <= allowed ->
-                if (isCached) Verdict.ACCEPT else accept(elapsedSec, tempC, false, Verdict.ACCEPT)
-            isCached -> Verdict.HOLD
-            provisional || abs(tempC - candidateC) <= 1.5 -> accept(elapsedSec, tempC, false, Verdict.RESTART)
-            else -> {
-                candidateC = tempC
-                Verdict.HOLD
-            }
+        // Until a later update confirms the first reading, even a small jump is a reason to start over
+        val allowed = if (confirmed) 1.5 + 0.05 * dt else 0.3 + 0.03 * dt.coerceAtMost(120.0)
+        val isFirst = lastC.isNaN()
+        val verdict = if (isFirst || abs(tempC - lastC) <= allowed) Verdict.ACCEPT else Verdict.RESTART
+        if (verdict == Verdict.RESTART) {
+            confirmed = false
+        } else if (!isFirst && dt >= CONFIRM_AFTER_SEC) {
+            confirmed = true
         }
-    }
-
-    private fun accept(elapsedSec: Double, tempC: Double, isCached: Boolean, verdict: Verdict): Verdict {
         lastC = tempC
         lastSec = elapsedSec
-        provisional = isCached
-        candidateC = Double.NaN
+        if (sequence != NO_SEQUENCE) lastSequence = sequence
         return verdict
     }
 }

@@ -36,6 +36,8 @@ import kotlin.math.abs
 class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     companion object {
+        /** BatteryManager.EXTRA_SEQUENCE, which the public SDK hides. */
+        private const val EXTRA_SEQUENCE = "seq"
         internal const val MICRO_AMP_THRESHOLD = 4_500L
 
         internal fun shouldLatchMicroAmps(rawCurrent: Long, avgCurrent: Long = Int.MIN_VALUE.toLong()): Boolean {
@@ -108,7 +110,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent != null) {
-                parseBatteryIntent(intent, isCached = isInitialStickyBroadcast)
+                parseBatteryIntent(intent)
             }
         }
     }
@@ -117,13 +119,13 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     fun start() {
         if (registered) return
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val sticky = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        // The stored broadcast returned here is also delivered to the receiver, together with newer ones it hides
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             context.registerReceiver(batteryReceiver, filter)
         }
         registered = true
-        if (sticky != null) parseBatteryIntent(sticky, isCached = true)
 
         // Optional environmental sensors (only present on select devices)
         sensorManager.getDefaultSensor(Sensor.TYPE_AMBIENT_TEMPERATURE)?.let {
@@ -342,30 +344,26 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         }
     }
 
-    /** [isCached] marks the stored broadcast Android hands out at registration, which can be hours old. */
-    private fun parseBatteryIntent(intent: Intent, isCached: Boolean) {
+    private fun parseBatteryIntent(intent: Intent) {
         val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+        val sequence = intent.getIntExtra(EXTRA_SEQUENCE, BatteryReadingGuard.NO_SEQUENCE)
         synchronized(stateLock) {
             val prev = batterySnapshot
             var tempC = prev.tempC
             var updateSeq = prev.updateSeq
             if (rawTemp in -300..850) {
-                val newTempC = rawTemp / 10.0
-                when (readingGuard.check(SystemClock.elapsedRealtime() / 1000.0, newTempC, isCached)) {
-                    BatteryReadingGuard.Verdict.HOLD -> Unit
-                    BatteryReadingGuard.Verdict.ACCEPT -> {
-                        tempC = newTempC
-                        updateSeq++
-                    }
+                tempC = rawTemp / 10.0
+                when (readingGuard.check(SystemClock.elapsedRealtime() / 1000.0, tempC, sequence)) {
+                    BatteryReadingGuard.Verdict.OUTDATED -> return
+                    BatteryReadingGuard.Verdict.ACCEPT -> Unit
                     BatteryReadingGuard.Verdict.RESTART -> {
-                        tempC = newTempC
-                        updateSeq++
                         estimator.reset()
                         equilibriumTracker.reset()
                         pendingAmbientStepC = 0.0
                         restartCount++
                     }
                 }
+                updateSeq++
             }
             batterySnapshot = BatterySnapshot(
                 tempC = tempC,

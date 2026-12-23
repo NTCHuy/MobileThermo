@@ -2,7 +2,7 @@
 
 ## After v1.0.6: First Phone Recording
 One 5-minute recording on a Redmi Note 13, no reference thermometer. It showed faults that the simulations had missed:
-- **Outdated first battery reading:** Android first returned 35.8 °C, then 26.3 °C half a second later. The estimate had already started from the old value. Such a reading is now discarded together with everything derived from it, and the starting guess uses the median power of the first 3 s instead of one sample.
+- **Outdated first battery reading:** Android first returned 35.8 °C, then 26.3 °C half a second later. The estimate had already started from the old value. Android 15 can store two battery broadcasts and delivers both at registration, so the first can be hours old. The newest one now always wins, everything derived from an outdated one is discarded, and the starting guess uses the median power of the first 3 s instead of one sample.
 - **Early `BATT LOCKED`:** this phone updates its battery temperature about every 64 s, so the wait between two updates looked steady. The lock now needs at least 3 real updates over 110 s.
 - **Slow correction of a wrong starting level:** with acoustics on, fusion trusted the battery model 6x less, and the correction appeared as a falling ΔT. It now follows the model at full trust and moves the ΔT baseline along.
 - **Not solved:** a breath at close range does not produce a usable temperature reading. ΔT swung in both directions, and the cause is unknown. The new `REC` button captures the `14–21 kHz` signal to study it.
@@ -53,7 +53,7 @@ One 5-minute recording on a Redmi Note 13, no reference thermometer. It showed f
 
 ## Final v1.0.5 Verification Results
 - **Repository Consistency (`python3 scripts/verify_repo_consistency.py`):** **PASSED** (`4,947` profiles, `86` brands, `146` mappings [`133` prefixes + `13` codenames], `SHA256SUMS.txt` OK, doc/TeX counts aligned to `69` tests).
-- **Unit & Robolectric Test Suite (`85` `@Test` methods across 12 files):**
+- **Unit & Robolectric Test Suite (`87` `@Test` methods across 12 files):**
   - `AcousticPhysicsTest`: 17 (Cramer speed/humidity, NaN out-of-range guards, mono CW lock-in, `±π` unwrap, 10.08M-sample wrapped-phase precision, sustained-shift re-anchor, unlocked-frame underrun flag preservation)
   - `FmcwChirpProcessorTest`: 15 (Radix-2 FFT, Bluestein CZT path, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, unlocked-frame underrun flag preservation, wind detection)
   - `SensorFusionTest`: 13 (fast transient bounds, relock continuity, railed-value/conflict/multipath cross-checks, confidence caps, `zeroDeltaT()`, disabled-battery non-conflict)
@@ -65,7 +65,7 @@ One 5-minute recording on a Redmi Note 13, no reference thermometer. It showed f
   - `MotionGateEngineTest`: 2 (fail-closed on `start()` and on `stop()`)
   - `PhoneCatalogRepositoryTest`: 2 (strict HTTPS & GitHub redirect allowlist validation)
   - `ThermalRcEngineTest`: 2 (`CURRENT_AVERAGE` µA latch disambiguation & `resetEstimator()` fail-closed check)
-  - *Note:* All 85 `@Test` methods across 12 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
+  - *Note:* All 87 `@Test` methods across 12 files must be re-run in CI / a local dev machine (`./gradlew testDebugUnitTest --rerun-tasks lintDebug lintVitalRelease assembleRelease`) when Android SDK/Gradle is available.
 - **Android Lint (`./gradlew lintDebug lintVitalRelease`, `abortOnError = true`):** Baseline **PASSED (0 errors)**; re-run in CI on push/PR.
 - **APK Builds (`assembleDebug` & R8-minified `assembleRelease`):**
   - Historical v1.0.4 baseline `app/build/outputs/apk/debug/app-debug.apk`: `9.4 MB` (`com.mobilethermo.app.debug`, `versionCode 5`, `versionName 1.0.4-debug`, `targetSdk 35`)
