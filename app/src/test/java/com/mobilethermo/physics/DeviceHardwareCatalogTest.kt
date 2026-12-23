@@ -14,12 +14,12 @@ import java.io.File
 class DeviceHardwareCatalogTest {
 
     @Test
-    fun builtInCatalogIsSlimAndDefaultsToRedmiNote13() {
-        assertEquals("redmi_note_13", DeviceHardwareCatalog.defaultProfile.id)
-        assertEquals("Redmi Note 13", DeviceHardwareCatalog.defaultProfile.displayName)
-        assertTrue(DeviceHardwareCatalog.builtInProfiles.size in 8..20)
-        assertEquals(0.150, DeviceHardwareCatalog.defaultProfile.acousticPathLengthM, 1e-6)
-        assertTrue(DeviceHardwareCatalog.defaultProfile.hasDualSpeakers)
+    fun builtInCatalogDefaultsHonestlyToGenericStereoAndIncludesMonoModels() {
+        assertEquals("generic_stereo", DeviceHardwareCatalog.defaultProfile.id)
+        assertTrue(DeviceHardwareCatalog.builtInProfiles.any { it.id == "generic_mono" && !it.hasDualSpeakers })
+        assertTrue(DeviceHardwareCatalog.builtInProfiles.any { it.id == "samsung_galaxy_a15" && !it.hasDualSpeakers })
+        assertTrue(DeviceHardwareCatalog.builtInProfiles.any { it.id == "xiaomi_redmi_13c_5g" && !it.hasDualSpeakers })
+        assertTrue(DeviceHardwareCatalog.builtInProfiles.any { it.id == "redmi_note_13" && it.hasDualSpeakers })
     }
 
     @Test
@@ -44,9 +44,9 @@ class DeviceHardwareCatalogTest {
         assertFalse(parsed[1].hasDualSpeakers)
 
         val merged = DeviceHardwareCatalog.mergeWithBuiltIn(parsed)
-        assertEquals("redmi_note_13", merged.first().id)
+        assertEquals("generic_stereo", merged.first().id)
         assertTrue(merged.any { it.id == "galaxy_a15" })
-        assertTrue(merged.any { it.id == "generic_stereo" })
+        assertTrue(merged.any { it.id == "redmi_note_13" })
     }
 
     @Test
@@ -71,18 +71,48 @@ class DeviceHardwareCatalogTest {
     }
 
     @Test
-    fun matchDeviceAutoSelectsMatchingPhoneProfileAndRejectsFutureSchemaVersion() {
-        val pixel = DeviceHardwareCatalog.matchDevice("Google", "Pixel 9 Pro")
-        assertEquals("google_pixel_9_pro", pixel?.id)
+    fun matchDeviceAutoSelectsRealHardwareModelCodesAndPixelCodenames() {
+        // Built-in offline catalog matching
+        assertEquals("samsung_galaxy_s24_ultra", DeviceHardwareCatalog.matchDevice("samsung", "SM-S928B")?.id)
+        val a15BuiltIn = DeviceHardwareCatalog.matchDevice("samsung", "SM-A155F")
+        assertEquals("samsung_galaxy_a15", a15BuiltIn?.id)
+        assertFalse("Galaxy A15 must match mono speaker profile", a15BuiltIn!!.hasDualSpeakers)
+        assertEquals(0.032, a15BuiltIn.acousticPathLengthM, 1e-6)
 
-        val galaxy = DeviceHardwareCatalog.matchDevice("samsung", "Galaxy S24 Ultra")
-        assertEquals("samsung_galaxy_s24_ultra", galaxy?.id)
+        assertEquals("redmi_note_13", DeviceHardwareCatalog.matchDevice("Xiaomi", "23129RAA4G")?.id)
+        assertEquals("xiaomi_redmi_note_13_pro_5g", DeviceHardwareCatalog.matchDevice("Xiaomi", "2312DRA50G")?.id)
+        val r13c = DeviceHardwareCatalog.matchDevice("Xiaomi", "23106RN0DA")
+        assertEquals("xiaomi_redmi_13c_5g", r13c?.id)
+        assertFalse(r13c!!.hasDualSpeakers)
 
-        val redmi = DeviceHardwareCatalog.matchDevice("Xiaomi", "Redmi Note 13")
-        assertEquals("redmi_note_13", redmi?.id)
+        assertEquals("oppo_reno12_5g", DeviceHardwareCatalog.matchDevice("OPPO", "CPH2625")?.id)
+        assertEquals("oneplus_13", DeviceHardwareCatalog.matchDevice("OnePlus", "CPH2653")?.id)
+        assertEquals("oneplus_12", DeviceHardwareCatalog.matchDevice("OnePlus", "CPH2581")?.id)
+        assertEquals("realme_gt_6", DeviceHardwareCatalog.matchDevice("realme", "RMX3851")?.id)
+        val v30 = DeviceHardwareCatalog.matchDevice("vivo", "V2318")
+        assertEquals("vivo_v30", v30?.id)
+        assertFalse(v30!!.hasDualSpeakers)
 
-        val unknown = DeviceHardwareCatalog.matchDevice("AcmeCorp", "NonexistentPhone 999")
-        assertEquals(null, unknown)
+        assertEquals("google_pixel_9_pro", DeviceHardwareCatalog.matchDevice("Google", "Pixel 9 Pro")?.id)
+        assertEquals("google_pixel_9_pro", DeviceHardwareCatalog.matchDevice("Google", "Pixel", device = "caiman")?.id)
+        assertEquals("nothing_phone_2", DeviceHardwareCatalog.matchDevice("Nothing", "A065")?.id)
+
+        // Full GitHub JSON catalog matching (including non-built-in mono & stereo models)
+        val file = listOf(File("../hardware/phone_profiles.json"), File("hardware/phone_profiles.json"))
+            .first { it.exists() }
+        val fullCatalog = DeviceHardwareCatalog.mergeWithBuiltIn(
+            DeviceHardwareCatalog.parseCatalogJson(file.readText(Charsets.UTF_8))
+        )
+        assertEquals("samsung_galaxy_s24_ultra", DeviceHardwareCatalog.matchDevice("samsung", "SM-S928B", fullCatalog)?.id)
+        assertEquals("samsung_galaxy_a15", DeviceHardwareCatalog.matchDevice("samsung", "SM-A155F", fullCatalog)?.id)
+        assertEquals("xiaomi_redmi_note_13_5g", DeviceHardwareCatalog.matchDevice("Xiaomi", "2312DRAABG", fullCatalog)?.id)
+        assertEquals("oppo_find_x8", DeviceHardwareCatalog.matchDevice("OPPO", "CPH2651", fullCatalog)?.id)
+        assertEquals("sony_xperia_1_vi", DeviceHardwareCatalog.matchDevice("Sony", "XQ-EC54", fullCatalog)?.id)
+        assertEquals("honor_magic6_pro", DeviceHardwareCatalog.matchDevice("HONOR", "BVL-N49", fullCatalog)?.id)
+        assertEquals("motorola_edge_50_pro", DeviceHardwareCatalog.matchDevice("motorola", "XT2403-2", fullCatalog)?.id)
+
+        // Unknown devices return null (so caller warns user and uses Generic Stereo)
+        assertEquals(null, DeviceHardwareCatalog.matchDevice("AcmeCorp", "NonexistentPhone 999", fullCatalog))
 
         val futureJson = """{"version":2,"count":1,"profiles":[{"id":"x","n":"X","s":"X","b":"B","l":0.14,"r":4.0,"t":900,"d":1}]}"""
         assertTrue(DeviceHardwareCatalog.parseCatalogJson(futureJson).isEmpty())

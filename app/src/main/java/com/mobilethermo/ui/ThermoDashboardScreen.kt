@@ -58,11 +58,17 @@ import com.mobilethermo.physics.BatteryStability
 import com.mobilethermo.physics.ChirpBand
 import com.mobilethermo.physics.DeviceHardwareCatalog
 import com.mobilethermo.physics.DeviceHardwareProfile
-import com.mobilethermo.physics.DriftCalibrator
 import com.mobilethermo.ui.theme.ThermoColors
 import com.mobilethermo.ui.theme.ThermoTypography
 import java.util.Locale
 import kotlin.math.abs
+
+private fun formatCountdown(remainingSec: Int): String {
+    val clamped = remainingSec.coerceAtLeast(0)
+    val m = clamped / 60
+    val s = clamped % 60
+    return String.format(Locale.US, "%02d:%02d", m, s)
+}
 
 enum class TemperatureUnit(val symbol: String) {
     CELSIUS("°C"),
@@ -107,6 +113,8 @@ data class ThermoUiState(
     val chirpBand: ChirpBand = ChirpBand.SILENT,
     val beatFreqHz: Double = Double.NaN,
     val windDetected: Boolean = false,
+    val multipathDetected: Boolean = false,
+    val sensorConflict: Boolean = false,
     val thermalRcActive: Boolean = false,
     val thermalRcEnabled: Boolean = true,
     val batteryStability: BatteryStability = BatteryStability.SETTLING,
@@ -114,15 +122,18 @@ data class ThermoUiState(
     val hwThermActive: Boolean = false,
     val batteryTempC: Double = Double.NaN,
     val selfHeatPowerW: Double = Double.NaN,
-    val carrierFreqHz: Double = 17_250.0,
+    val carrierFreqHz: Double = 19_000.0,
     val snrDb: Double = Double.NaN,
     val imuVariance: Double = Double.NaN,
     val isCalibrating: Boolean = false,
     val calibrationRemainingSec: Int = 0,
     val calibrationProgress: Float = 0f,
+    val calibrationFailed: Boolean = false,
+    val calibrationMessage: String? = null,
     val referenceTempC: Double = Double.NaN,
     val calibratedPathLengthM: Double = Double.NaN,
     val selectedProfile: DeviceHardwareProfile = DeviceHardwareCatalog.defaultProfile,
+    val profileAutoMatched: Boolean = true,
     val availableProfiles: List<DeviceHardwareProfile> = DeviceHardwareCatalog.builtInProfiles,
     val catalogSyncStatus: CatalogSyncStatus = CatalogSyncStatus.LOCAL,
     val samples: List<WaveformPoint> = emptyList()
@@ -145,10 +156,12 @@ fun ThermoDashboardScreen(
     onAcousticToggle: (Boolean) -> Unit,
     onThermalRcToggle: (Boolean) -> Unit,
     onAcousticDenied: () -> Unit,
+    onCalibrationPermissionDenied: () -> Unit = {},
     onExportCsv: () -> Unit,
     onCancelCalibration: () -> Unit = {},
     onClearCalibration: () -> Unit = {},
     onApplyReferenceTemp: (Double) -> Unit = {},
+    onApplyReferenceAnchor: (Double) -> Unit = {},
     onSelectDeviceProfile: (DeviceHardwareProfile) -> Unit = {},
     onSyncCatalog: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -174,7 +187,7 @@ fun ThermoDashboardScreen(
             }
         } else {
             if (refVal != null) {
-                onApplyReferenceTemp(refVal)
+                onCalibrationPermissionDenied()
             } else {
                 onAcousticDenied()
             }
@@ -304,6 +317,10 @@ fun ThermoDashboardScreen(
             state = state,
             onApplyRefTemp = { refVal ->
                 requestOrApplyRefTemp(refVal)
+                showCalDialog = false
+            },
+            onApplyRefAnchor = { refVal ->
+                onApplyReferenceAnchor(refVal)
                 showCalDialog = false
             },
             onStop = {
@@ -445,37 +462,39 @@ private fun TopStatusBar(
             )
             val isWide = state.chirpBand == ChirpBand.WIDE
             ChannelTogglePill(
-                label = if (isWide) "WIDE 20K" else "SILENT",
+                label = if (isWide) "WIDE 20K" else "17-21K",
                 enabled = true,
                 active = isWide || state.acousticEnabled,
                 activeColor = if (isWide) ThermoColors.WarmingAmber else ThermoColors.CoolingCyan,
-                onClickLabel = if (isWide) "Switch to silent near-ultrasonic chirp" else "Switch to wideband phase-whitened chirp",
+                onClickLabel = if (isWide) "Switch to 17-21 kHz near-ultrasonic chirp" else "Switch to wideband phase-whitened chirp",
                 onClick = onToggleChirpBand
             )
             val hasCalPath = state.calibratedPathLengthM.isFinite()
             val hasRefCal = state.referenceTempC.isFinite()
             val calLabel = when {
-                state.isCalibrating -> "CAL ${DriftCalibrator.formatRemaining(state.calibrationRemainingSec)}"
+                state.isCalibrating -> "CAL ${formatCountdown(state.calibrationRemainingSec)}"
+                state.calibrationFailed -> "CAL ERR"
                 hasCalPath -> "CAL d"
                 hasRefCal -> "CAL REF"
                 else -> "CAL"
             }
             val calColor = when {
                 state.isCalibrating -> ThermoColors.WarmingAmber
+                state.calibrationFailed -> ThermoColors.WarmingCoral
                 hasCalPath || hasRefCal -> ThermoColors.ActiveEmerald
                 else -> ThermoColors.TextSecondary
             }
             HudActionPill(
                 label = calLabel,
-                highlighted = state.isCalibrating || hasCalPath || hasRefCal,
+                highlighted = state.isCalibrating || state.calibrationFailed || hasCalPath || hasRefCal,
                 accentColor = calColor,
                 onClickLabel = "Configure reference calibration",
                 onClick = onOpenCalibration
             )
             HudActionPill(
-                label = state.selectedProfile.shortLabel,
-                highlighted = false,
-                accentColor = ThermoColors.TextPrimary,
+                label = if (!state.profileAutoMatched) "SET MODEL" else state.selectedProfile.shortLabel,
+                highlighted = !state.profileAutoMatched,
+                accentColor = if (!state.profileAutoMatched) ThermoColors.WarmingAmber else ThermoColors.TextPrimary,
                 onClickLabel = "Select phone hardware model",
                 onClick = onOpenDevicePicker
             )
@@ -634,6 +653,7 @@ private fun HudActionPill(
 private fun CalibrationDialog(
     state: ThermoUiState,
     onApplyRefTemp: (Double) -> Unit,
+    onApplyRefAnchor: (Double) -> Unit,
     onStop: () -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit
@@ -670,7 +690,7 @@ private fun CalibrationDialog(
                         color = ThermoColors.TextPrimary
                     )
                     Text(
-                        text = "KEEP FLAT · ROOM STEADY",
+                        text = "KEEP FLAT · BATT AUTO-OFF",
                         style = ThermoTypography.Pill,
                         color = ThermoColors.TextSecondary
                     )
@@ -694,6 +714,26 @@ private fun CalibrationDialog(
                 }
             }
 
+            if (state.calibrationFailed && !state.calibrationMessage.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ThermoColors.WarmingCoral.copy(alpha = 0.12f))
+                        .border(1.dp, ThermoColors.WarmingCoral.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = state.calibrationMessage,
+                        style = ThermoTypography.Pill,
+                        color = ThermoColors.WarmingCoral,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
             if (state.isCalibrating) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -701,12 +741,12 @@ private fun CalibrationDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "FMCW d CAL",
+                        text = "WIDE d CAL",
                         style = ThermoTypography.Pill,
                         color = ThermoColors.WarmingAmber
                     )
                     Text(
-                        text = DriftCalibrator.formatRemaining(state.calibrationRemainingSec),
+                        text = formatCountdown(state.calibrationRemainingSec),
                         style = ThermoTypography.MetricValue,
                         color = ThermoColors.WarmingAmber
                     )
@@ -751,51 +791,58 @@ private fun CalibrationDialog(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ThermoColors.Background)
+                    .border(1.dp, ThermoColors.Border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ThermoColors.Background)
-                        .border(1.dp, ThermoColors.Border, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (refInput.isEmpty()) {
-                            Text(
-                                text = "REF ${state.unit.symbol}",
-                                style = ThermoTypography.Pill,
-                                color = ThermoColors.TextMuted
-                            )
-                        }
-                        BasicTextField(
-                            value = refInput,
-                            onValueChange = { if (it.length <= 7) refInput = it },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            textStyle = ThermoTypography.MetricValue.copy(color = ThermoColors.TextPrimary),
-                            cursorBrush = SolidColor(ThermoColors.CoolingCyan),
-                            modifier = Modifier.fillMaxWidth()
+                Box(modifier = Modifier.weight(1f)) {
+                    if (refInput.isEmpty()) {
+                        Text(
+                            text = "REF ${state.unit.symbol}",
+                            style = ThermoTypography.Pill,
+                            color = ThermoColors.TextMuted
                         )
                     }
-                    Text(
-                        text = state.unit.symbol,
-                        style = ThermoTypography.Pill,
-                        color = ThermoColors.TextMuted
+                    BasicTextField(
+                        value = refInput,
+                        onValueChange = { if (it.length <= 7) refInput = it },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        textStyle = ThermoTypography.MetricValue.copy(color = ThermoColors.TextPrimary),
+                        cursorBrush = SolidColor(ThermoColors.CoolingCyan),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
+                Text(
+                    text = state.unit.symbol,
+                    style = ThermoTypography.Pill,
+                    color = ThermoColors.TextMuted
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 ActionButton(
-                    label = "CAL",
-                    contentDesc = "Calibrate distance and reference temperature",
+                    label = "SET REF",
+                    contentDesc = "Set reference temperature anchor and turn battery estimate off",
+                    accent = if (refValid) ThermoColors.CoolingCyan else null,
+                    onClick = { if (refValid) onApplyRefAnchor(parsedRef) },
+                    modifier = Modifier.weight(1f)
+                )
+                ActionButton(
+                    label = "CAL d",
+                    contentDesc = "Run 12 second wideband distance calibration and turn battery estimate off",
                     accent = if (refValid) ThermoColors.ActiveEmerald else null,
                     onClick = { if (refValid) onApplyRefTemp(parsedRef) },
-                    modifier = Modifier.weight(0.45f)
+                    modifier = Modifier.weight(1f)
                 )
             }
 
@@ -807,7 +854,7 @@ private fun CalibrationDialog(
                     if (state.isCalibrating) {
                         ActionButton(
                             label = "STOP",
-                            contentDesc = "Stop active calibration",
+                            contentDesc = "Stop and undo active calibration",
                             accent = ThermoColors.WarmingCoral,
                             onClick = onStop,
                             modifier = Modifier.weight(1f)
@@ -856,10 +903,12 @@ private fun HeroTelemetryCard(state: ThermoUiState) {
                 style = ThermoTypography.MetricLabel,
                 color = ThermoColors.TextSecondary
             )
+            val qualText = if (state.sensorConflict) "CONFLICT · ${state.confidence}%" else "QUAL ${state.confidence}%"
+            val qualColor = if (state.sensorConflict) ThermoColors.WarmingAmber else ThermoColors.TextSecondary
             Text(
-                text = "QUAL ${state.confidence}%",
+                text = qualText,
                 style = ThermoTypography.Pill,
-                color = ThermoColors.TextSecondary
+                color = qualColor
             )
         }
 
@@ -890,13 +939,14 @@ private fun HeroTelemetryCard(state: ThermoUiState) {
         Text(
             text = ambText,
             style = ThermoTypography.MetricValue,
-            color = ThermoColors.TextSecondary,
+            color = if (state.sensorConflict) ThermoColors.WarmingAmber else ThermoColors.TextSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
 
         val confFrac = (state.confidence.coerceIn(0, 100)) / 100f
         val barColor = when {
+            state.sensorConflict || state.multipathDetected -> ThermoColors.WarmingAmber
             state.confidence >= 70 -> ThermoColors.ActiveEmerald
             state.confidence >= 40 -> ThermoColors.WarmingAmber
             else -> ThermoColors.WarmingCoral
@@ -936,6 +986,7 @@ private fun MetricStrip2x2(state: ThermoUiState) {
     }
     val carrierLabel = when {
         state.acousticStatus == AcousticInterferometerEngine.Status.LOCKED && state.windDetected -> "CARRIER · WIND"
+        state.acousticStatus == AcousticInterferometerEngine.Status.LOCKED && state.multipathDetected -> "CARRIER · ECHO"
         state.acousticStatus == AcousticInterferometerEngine.Status.LOCKED &&
             state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC -> {
             if (state.chirpBand == ChirpBand.WIDE) "WIDE · 2M" else "FMCW · 2M"
@@ -958,6 +1009,13 @@ private fun MetricStrip2x2(state: ThermoUiState) {
                         String.format(Locale.US, "WIND · %.0f dB", state.snrDb) to ThermoColors.WarmingAmber
                     } else {
                         "WIND" to ThermoColors.WarmingAmber
+                    }
+                }
+                state.multipathDetected -> {
+                    if (state.snrDb.isFinite()) {
+                        String.format(Locale.US, "ECHO · %.0f dB", state.snrDb) to ThermoColors.WarmingAmber
+                    } else {
+                        "ECHO" to ThermoColors.WarmingAmber
                     }
                 }
                 state.acousticCaptureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC &&

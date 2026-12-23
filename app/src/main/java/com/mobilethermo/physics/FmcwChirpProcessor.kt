@@ -16,17 +16,20 @@ import kotlin.math.sqrt
 
 /**
  * Acoustic chirp operating mode for dual-mic FMCW sensing.
- * - [SILENT]: Near-ultrasonic 14.0-20.5 kHz linear chirp (inaudible; isolates direct air-borne
- *   path from 0 Hz structure-borne leakage and distant room echoes).
+ * - [SILENT]: Near-ultrasonic 17.0-21.0 kHz linear chirp (inaudible to most adults at low SPL,
+ *   though children and pets may still hear high frequencies; isolates direct air-borne path for
+ *   relative carrier-phase deltaT tracking only, since 4 kHz bandwidth cannot resolve close multipath
+ *   for absolute beat-frequency thermometry).
  * - [WIDE]: Phase-whitened 1.0-21.0 kHz chirp (soft low-SPL white noise; 1.7 cm multipath
- *   resolution, brother-peak MAP multipath rejection, and highest absolute temperature accuracy).
+ *   resolution, brother-peak MAP multipath rejection, split-half multipath gating, and highest
+ *   absolute temperature accuracy).
  */
 enum class ChirpBand(
     val fMinHz: Double,
     val fMaxHz: Double,
     val phaseWhitened: Boolean
 ) {
-    SILENT(fMinHz = 14_000.0, fMaxHz = 20_500.0, phaseWhitened = false),
+    SILENT(fMinHz = 17_000.0, fMaxHz = 21_000.0, phaseWhitened = false),
     WIDE(fMinHz = 1_000.0, fMaxHz = 21_000.0, phaseWhitened = true);
 
     val bandwidthHz: Double get() = fMaxHz - fMinHz
@@ -144,7 +147,9 @@ class FmcwChirpProcessor(
         val windDetected: Boolean,
         val windScore: Double,
         val zeroGen: Int,
-        val absoluteTempC: Double = Double.NaN
+        val absoluteTempC: Double = Double.NaN,
+        val multipathDetected: Boolean = false,
+        val multipathScoreHz: Double = 0.0
     )
 
     companion object {
@@ -156,13 +161,20 @@ class FmcwChirpProcessor(
         private const val EQ_REG_DELTA = 0.15
         private const val POWER_SPEC_EMA_ALPHA = 0.25
         private const val BEAT_FREQ_EMA_ALPHA = 0.22
-        private const val MAX_PHASE_STEP_RAD = 1.6
+        private const val MAX_PHASE_STEP_RAD = 0.65
+        private const val MAX_PEAK_AMP_REL_JUMP = 0.40
+        private const val PEAK_AMP_EMA_ALPHA = 0.15
+        private const val WIDE_MULTIPATH_SPLIT_HZ = 1.50
+        private const val WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65
+        private const val WIDE_MULTIPATH_MAINLOBE_RES = 0.105
+        private const val MULTIPATH_EMA_ALPHA = 0.30
         private const val NOISE_PROBE_COUNT = 16
         private const val EQ_SMOOTH_HALF_BINS = 16
     }
 
     private val fftLen: Int = frameSamples
     private val syncFftLen: Int = frameSamples * 2
+    private val halfFrameSamples: Int = frameSamples / 2
 
     // Precomputed normalized TX waveform (Tukey-tapered linear chirp or phase-whitened noise)
     val txWaveform: DoubleArray
@@ -175,6 +187,8 @@ class FmcwChirpProcessor(
 
     // Window & passband bounds
     private val hannWindow: DoubleArray
+    private val halfHannWindow: DoubleArray
+    private val halfHannSum: Double
     private val minPassBin: Int
     private val maxPassBin: Int
 
@@ -187,6 +201,11 @@ class FmcwChirpProcessor(
     private val fftRIm = DoubleArray(fftLen)
     private val mixRe = DoubleArray(frameSamples)
     private val mixIm = DoubleArray(frameSamples)
+    private val unwindowedMixRe = DoubleArray(frameSamples)
+    private val unwindowedMixIm = DoubleArray(frameSamples)
+    private val halfScratchRe = DoubleArray(halfFrameSamples)
+    private val halfScratchIm = DoubleArray(halfFrameSamples)
+    private val splitGridPow = DoubleArray(37)
     private val channelMagEma = DoubleArray(fftLen / 2 + 1)
     private val channelMagSmooth = DoubleArray(fftLen / 2 + 1)
     private var channelMagInit = false
@@ -196,15 +215,15 @@ class FmcwChirpProcessor(
     private val windSubMeanR = DoubleArray(WIND_SUBFRAMES)
 
     // Zoom-DFT search grid covering physical smartphone STMDD range [0.04..0.24 m]
-    // Plus brother-peak headroom up to ~215 Hz (WIDE) or ~78 Hz (SILENT)
+    // Plus brother-peak headroom up to ~215 Hz (WIDE) or ~52 Hz (SILENT 17-21 kHz)
     private val zoomStepHz: Double = if (band == ChirpBand.WIDE) 0.50 else 0.25
-    private val zoomMinHz: Double = if (band == ChirpBand.WIDE) 16.0 else 6.0
-    private val zoomMaxHz: Double = if (band == ChirpBand.WIDE) 215.0 else 78.0
+    private val zoomMinHz: Double = if (band == ChirpBand.WIDE) 16.0 else 4.0
+    private val zoomMaxHz: Double = if (band == ChirpBand.WIDE) 215.0 else 52.0
     private val zoomCount: Int = (((zoomMaxHz - zoomMinHz) / zoomStepHz).toInt() + 1).coerceAtLeast(32)
     private val avgPosPower = DoubleArray(zoomCount)
     private val avgNegPower = DoubleArray(zoomCount)
     private val noiseProbeFreqs = DoubleArray(NOISE_PROBE_COUNT) { idx ->
-        if (band == ChirpBand.WIDE) 440.0 + idx * 40.0 else 160.0 + idx * 20.0
+        if (band == ChirpBand.WIDE) 440.0 + idx * 40.0 else 120.0 + idx * 15.0
     }
     private val avgPosNoiseProbe = DoubleArray(NOISE_PROBE_COUNT)
     private val avgNegNoiseProbe = DoubleArray(NOISE_PROBE_COUNT)
@@ -225,6 +244,12 @@ class FmcwChirpProcessor(
     private var lastPolaritySet = false
     private var lastRightIsFar = false
     private var smoothedBeatHz = Double.NaN
+    private var multipathDivEmaHz = 0.0
+    private var multipathDivInit = false
+    private var mainlobeResEma = 0.0
+    private var mainlobeResInit = false
+    private var peakAmpEma = 0.0
+    private var peakAmpEmaInit = false
     private var hasLastPhase = false
     private var lastWrappedPhase = 0.0
     private var unwrappedPhase = 0.0
@@ -243,6 +268,12 @@ class FmcwChirpProcessor(
         hannWindow = DoubleArray(frameSamples) { k ->
             0.5 * (1.0 - cos(TWO_PI * k / (frameSamples - 1).coerceAtLeast(1)))
         }
+        halfHannWindow = DoubleArray(halfFrameSamples) { k ->
+            0.5 * (1.0 - cos(TWO_PI * k / (halfFrameSamples - 1).coerceAtLeast(1)))
+        }
+        var hs = 0.0
+        for (v in halfHannWindow) hs += v
+        halfHannSum = hs.coerceAtLeast(1e-12)
         val binHz = sampleRateHz.toDouble() / fftLen
         minPassBin = (band.fMinHz / binHz).toInt().coerceIn(1, fftLen / 2 - 2)
         maxPassBin = (band.fMaxHz / binHz).toInt().coerceIn(minPassBin + 1, fftLen / 2 - 1)
@@ -358,6 +389,12 @@ class FmcwChirpProcessor(
         lastPolaritySet = false
         lastRightIsFar = false
         smoothedBeatHz = Double.NaN
+        multipathDivEmaHz = 0.0
+        multipathDivInit = false
+        mainlobeResEma = 0.0
+        mainlobeResInit = false
+        peakAmpEma = 0.0
+        peakAmpEmaInit = false
         hasLastPhase = false
         lastWrappedPhase = 0.0
         unwrappedPhase = 0.0
@@ -527,6 +564,10 @@ class FmcwChirpProcessor(
 
         // Sub-window impulsive interference clamp (suppresses transient claps/bursts along chirp)
         clampImpulsiveSubwindows(mixRe, mixIm)
+        if (band == ChirpBand.WIDE) {
+            System.arraycopy(mixRe, 0, unwindowedMixRe, 0, frameSamples)
+            System.arraycopy(mixIm, 0, unwindowedMixIm, 0, frameSamples)
+        }
         // Subtract Hann-weighted complex DC mean (0 Hz structure-borne chassis leakage) with zero phase bias
         var wSum = 0.0
         var dcRe = 0.0
@@ -641,11 +682,25 @@ class FmcwChirpProcessor(
         val idxMin = ((fSearchMin - zoomMinHz) / zoomStepHz).toInt().coerceIn(1, zoomCount - 2)
         val idxMax = ((fSearchMax - zoomMinHz) / zoomStepHz).toInt().coerceIn(idxMin, zoomCount - 2)
 
+        val refC = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
+        val expectedBeatHz = if (refPath.isFinite() && refPath > 0.01) {
+            (band.bandwidthHz * refPath) / (durationSec * refC)
+        } else {
+            Double.NaN
+        }
+        val polMinHz = if (band == ChirpBand.SILENT) {
+            val floorHz = if (expectedBeatHz.isFinite()) min(15.0, expectedBeatHz * 0.75) else 15.0
+            max(fSearchMin, floorHz)
+        } else {
+            fSearchMin
+        }
+        val polIdxMin = ((polMinHz - zoomMinHz) / zoomStepHz).toInt().coerceIn(idxMin, idxMax)
+
         var maxPosPeakPow = 0.0
         var maxNegPeakPow = 0.0
         var maxPosRawPow = 0.0
         var maxNegRawPow = 0.0
-        for (b in idxMin..idxMax) {
+        for (b in polIdxMin..idxMax) {
             val pp = avgPosPower[b]
             val pn = avgNegPower[b]
             if (pp > maxPosRawPow) maxPosRawPow = pp
@@ -667,9 +722,15 @@ class FmcwChirpProcessor(
         }
         val rightIsFar = polarityScore > 0.0
         if (lastPolaritySet && rightIsFar != lastRightIsFar) {
-            // Polarity flipped: reset phase unwrapper & beat EMA so opposite spectrum cannot inject a step jump
+            // Polarity flipped: reset phase unwrapper & EMAs so opposite spectrum cannot inject a step jump
             hasLastPhase = false
             smoothedBeatHz = Double.NaN
+            multipathDivEmaHz = 0.0
+            multipathDivInit = false
+            mainlobeResEma = 0.0
+            mainlobeResInit = false
+            peakAmpEma = 0.0
+            peakAmpEmaInit = false
         }
         lastPolaritySet = true
         lastRightIsFar = rightIsFar
@@ -685,12 +746,6 @@ class FmcwChirpProcessor(
         val noiseFloor = medianProbe.coerceAtLeast(1e-18)
 
         // 7. Peak selection: AcuTe+ MAP brother-peak multipath selector (WIDE) or averaged local max (SILENT)
-        val refC = CramerAcoustics.speedOfSoundMps(refTempC, rhFraction, pressurePa)
-        val expectedBeatHz = if (refPath.isFinite() && refPath > 0.01) {
-            (band.bandwidthHz * refPath) / (durationSec * refC)
-        } else {
-            Double.NaN
-        }
         val peakIdx = selectMainPeakIndex(
             power = activePower,
             idxMin = idxMin,
@@ -723,6 +778,16 @@ class FmcwChirpProcessor(
         //    and distant multipath while providing <0.05 K relative deltaT resolution!)
         val targetZeroGen = pendingZeroGen.get()
         if (isLocked) {
+            val curPeakAmp = hypot(activeCurRe[peakIdx], activeCurIm[peakIdx])
+            val ampJump = peakAmpEmaInit && peakAmpEma > 1e-9 &&
+                (abs(curPeakAmp - peakAmpEma) / peakAmpEma) > MAX_PEAK_AMP_REL_JUMP
+            if (!peakAmpEmaInit) {
+                peakAmpEma = curPeakAmp
+                peakAmpEmaInit = true
+            } else {
+                peakAmpEma += PEAK_AMP_EMA_ALPHA * (curPeakAmp - peakAmpEma)
+            }
+
             // Evaluate isolated peak complex phase with consistent sign convention (dphi > 0 when T rises):
             // Both polarities yield signedPhase = -2*pi*f_c*dt + 2*pi*f_d*(fracOffset/fs), so
             // subtracting syncCorr cancels fractional subsample alignment jitter for BOTH rightIsFar & leftIsFar.
@@ -737,7 +802,7 @@ class FmcwChirpProcessor(
                 hasLastPhase = true
             } else {
                 val rawDiff = CramerAcoustics.wrapPhaseRad(wrapped - lastWrappedPhase)
-                if (abs(rawDiff) <= MAX_PHASE_STEP_RAD) {
+                if (!ampJump && abs(rawDiff) <= MAX_PHASE_STEP_RAD) {
                     unwrappedPhase += rawDiff
                 }
                 lastWrappedPhase = wrapped
@@ -753,14 +818,53 @@ class FmcwChirpProcessor(
 
         val deltaZero = if (zeroBaselinePhase.isNaN()) 0.0 else (unwrappedPhase - zeroBaselinePhase)
 
-        // 10. Direct absolute T_amb from beat frequency + calibrated d_STMDD via Cramer (1993)
-        val absTempC = if (isLocked && calibratedPathLengthM.isFinite() && smoothedBeatHz.isFinite() && smoothedBeatHz > 1.0) {
+        // 10. Split-half chirp beat consistency + Hann-mainlobe residual multipath detector (WIDE mode only)
+        var multipathDetected = false
+        if (band == ChirpBand.WIDE && isLocked && rawBeatHz.isFinite()) {
+            val fH1 = computeSplitHalfPeakHz(0, rawBeatHz, rightIsFar)
+            val fH2 = computeSplitHalfPeakHz(halfFrameSamples, rawBeatHz, rightIsFar)
+            val rawDivHz = abs(fH1 - fH2)
+            multipathDivEmaHz = if (!multipathDivInit) {
+                multipathDivInit = true
+                rawDivHz
+            } else {
+                multipathDivEmaHz + MULTIPATH_EMA_ALPHA * (rawDivHz - multipathDivEmaHz)
+            }
+            val rawMainlobeRes = computeMainlobeResidual(activeCurRe, activeCurIm, peakIdx, rawBeatHz)
+            mainlobeResEma = if (!mainlobeResInit) {
+                mainlobeResInit = true
+                rawMainlobeRes
+            } else {
+                mainlobeResEma + MULTIPATH_EMA_ALPHA * (rawMainlobeRes - mainlobeResEma)
+            }
+            val boundaryClamped = peakIdx <= idxMin + 1 || peakIdx >= idxMax - 1
+            multipathDetected = boundaryClamped ||
+                multipathDivEmaHz > WIDE_MULTIPATH_SPLIT_HZ ||
+                (multipathDivEmaHz > WIDE_MULTIPATH_JOINT_SPLIT_HZ && mainlobeResEma > WIDE_MULTIPATH_MAINLOBE_RES)
+        } else if (band == ChirpBand.WIDE && !isLocked) {
+            multipathDivInit = false
+            multipathDivEmaHz = 0.0
+            mainlobeResInit = false
+            mainlobeResEma = 0.0
+        }
+
+        // 11. Direct absolute T_amb from beat frequency + calibrated d_STMDD via Cramer (1993)
+        //     Restricted strictly to clean, multipath-free WIDE frames (SILENT 4 kHz is relative-only).
+        val absTempC = if (band == ChirpBand.WIDE &&
+            isLocked &&
+            !multipathDetected &&
+            !windDetected &&
+            calibratedPathLengthM.isFinite() &&
+            smoothedBeatHz.isFinite() &&
+            smoothedBeatHz > 1.0
+        ) {
             val speedMps = (calibratedPathLengthM * band.bandwidthHz) / (smoothedBeatHz * durationSec)
-            CramerAcoustics.tempFromSpeedOfSoundC(
+            val solved = CramerAcoustics.tempFromSpeedOfSoundC(
                 targetSpeedMps = speedMps,
                 rhFraction = rhFraction,
                 pressurePa = pressurePa
             )
+            if (solved.isFinite() && solved > -19.5 && solved < 55.0) solved else Double.NaN
         } else {
             Double.NaN
         }
@@ -776,8 +880,129 @@ class FmcwChirpProcessor(
             windDetected = windDetected,
             windScore = windScore,
             zeroGen = appliedZeroGen,
-            absoluteTempC = absTempC
+            absoluteTempC = absTempC,
+            multipathDetected = multipathDetected,
+            multipathScoreHz = if (band == ChirpBand.WIDE) multipathDivEmaHz else 0.0
         )
+    }
+
+    /**
+     * Evaluate beat-frequency peak on one half of the unwindowed baseband chirp mix.
+     * For a linear chirp, the two time halves correspond to disjoint frequency sub-bands
+     * (1-11 kHz vs 11-21 kHz in WIDE mode); a close multipath echo pulls the two halves
+     * apart in frequency even when it merges inside the full-frame mainlobe.
+     */
+    private fun computeSplitHalfPeakHz(
+        startIdx: Int,
+        centerFreqHz: Double,
+        rightIsFar: Boolean
+    ): Double {
+        var dcRe = 0.0
+        var dcIm = 0.0
+        for (i in 0 until halfFrameSamples) {
+            val w = halfHannWindow[i]
+            dcRe += unwindowedMixRe[startIdx + i] * w
+            dcIm += unwindowedMixIm[startIdx + i] * w
+        }
+        val invWSum = 1.0 / halfHannSum
+        dcRe *= invWSum
+        dcIm *= invWSum
+        for (i in 0 until halfFrameSamples) {
+            val w = halfHannWindow[i]
+            halfScratchRe[i] = (unwindowedMixRe[startIdx + i] - dcRe) * w
+            halfScratchIm[i] = (unwindowedMixIm[startIdx + i] - dcIm) * w
+        }
+
+        val midHalf = 0.5 * (halfFrameSamples - 1)
+        val invFs = 1.0 / sampleRateHz
+        var bestIdx = 18
+        var bestPow = -1.0
+        for (j in 0..36) {
+            val f = (centerFreqHz - 18.0 + j * 1.0).coerceAtLeast(1.0)
+            val dOmega = TWO_PI * f * invFs
+            val startAngle = -dOmega * midHalf
+            var c = cos(startAngle)
+            var s = sin(startAngle)
+            val stepC = cos(dOmega)
+            val stepS = sin(dOmega)
+            var sr = 0.0
+            var si = 0.0
+            for (n in 0 until halfFrameSamples) {
+                val xr = halfScratchRe[n]
+                val xi = halfScratchIm[n]
+                if (rightIsFar) {
+                    sr += xr * c + xi * s
+                    si += xi * c - xr * s
+                } else {
+                    sr += xr * c - xi * s
+                    si += xi * c + xr * s
+                }
+                val nextC = c * stepC - s * stepS
+                s = s * stepC + c * stepS
+                c = nextC
+            }
+            val p = sr * sr + si * si
+            splitGridPow[j] = p
+            if (p > bestPow) {
+                bestPow = p
+                bestIdx = j
+            }
+        }
+        val baseFreq = (centerFreqHz - 18.0 + bestIdx * 1.0).coerceAtLeast(1.0)
+        if (bestIdx in 1..35) {
+            val pL = ln(splitGridPow[bestIdx - 1].coerceAtLeast(1e-18))
+            val pC = ln(splitGridPow[bestIdx].coerceAtLeast(1e-18))
+            val pR = ln(splitGridPow[bestIdx + 1].coerceAtLeast(1e-18))
+            val denom = pL - 2.0 * pC + pR
+            if (denom < -1e-9) {
+                val delta = (0.5 * (pL - pR) / denom).coerceIn(-0.5, 0.5)
+                return (baseFreq + delta).coerceAtLeast(1.0)
+            }
+        }
+        return baseFreq
+    }
+
+    /**
+     * Closed-form normalized Hann window mainlobe kernel W_hann(df) at offset [dfHz].
+     */
+    private fun hannKernelNorm(dfHz: Double): Double {
+        val x = dfHz * durationSec
+        if (abs(x) < 1e-7) return 1.0
+        if (abs(abs(x) - 1.0) < 1e-7) return 0.5
+        return sin(PI * x) / (PI * x * (1.0 - x * x))
+    }
+
+    /**
+     * Zero-O(N) mainlobe shape residual using already-computed Zoom-DFT bins at
+     * df = {-14, -12, -10, -8, -6, +6, +8, +10, +12, +14} Hz relative to the main peak.
+     * Detects close in-band multipath echoes distorting the ideal single-tone Hann mainlobe.
+     */
+    private fun computeMainlobeResidual(
+        curRe: DoubleArray,
+        curIm: DoubleArray,
+        peakIdx: Int,
+        rawBeatHz: Double
+    ): Double {
+        val peakFreqHz = zoomMinHz + peakIdx * zoomStepHz
+        val wPeak = hannKernelNorm(peakFreqHz - rawBeatHz)
+        if (abs(wPeak) < 0.25) return 0.0
+        val a0Re = curRe[peakIdx] / wPeak
+        val a0Im = curIm[peakIdx] / wPeak
+        val a0Mag = hypot(a0Re, a0Im)
+        if (a0Mag <= 1e-18) return 0.0
+
+        var maxRes = 0.0
+        // At zoomStepHz = 0.5 Hz, bin offsets +-12, +-16, +-20, +-24, +-28 correspond to +-6..+-14 Hz
+        for (binOff in -28..28 step 4) {
+            if (binOff in -8..8) continue
+            val k = peakIdx + binOff
+            if (k !in 0 until zoomCount) continue
+            val f = zoomMinHz + k * zoomStepHz
+            val w = hannKernelNorm(f - rawBeatHz)
+            val res = hypot(curRe[k] - a0Re * w, curIm[k] - a0Im * w) / a0Mag
+            if (res > maxRes) maxRes = res
+        }
+        return maxRes
     }
 
     /**

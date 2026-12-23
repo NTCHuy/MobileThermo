@@ -99,33 +99,30 @@ class FmcwChirpProcessorTest {
 
         val expectedBeat20 = (ChirpBand.SILENT.bandwidthHz * trueD) /
             (proc.durationSec * CramerAcoustics.speedOfSoundMps(20.0, 0.50))
-        // In 6.5 kHz SILENT mode (Rayleigh limit c/B = 5.3 cm), the 3.0 cm near-mic brother peak
-        // slightly pulls the raw beat peak by ~1 Hz; 1-point d_STMDD calibration absorbs this offset.
-        assertEquals(expectedBeat20, r20.smoothedBeatFreqHz, 1.5)
-
-        val calD = proc.calibratePathLengthM(r20.smoothedBeatFreqHz, refTempC = 20.0)
-        assertEquals("Calibrated effective d_STMDD within 6 mm of geometric baseline", trueD, calD, 0.006)
+        // In 4.0 kHz 17-21 kHz SILENT mode, beat frequency sits near ~20.4 Hz
+        assertEquals(expectedBeat20, r20.smoothedBeatFreqHz, 2.0)
 
         // Zero baseline at 20.0 C
         proc.zeroBaseline()
         run {
             val (l, r) = synthFrame(tempC = 20.0, rightIsFar = true)
-            proc.pushStereoBlock(l, r, nominalPathLengthM = 0.14, calibratedPathLengthM = calD)
+            proc.pushStereoBlock(l, r, nominalPathLengthM = trueD, calibratedPathLengthM = trueD)
         }
 
-        // 2. Step room temperature to 25.0 C (+5.0 K) and verify both absolute T_amb and isolated-peak phase deltaT
+        // 2. Step room temperature to 25.0 C (+5.0 K): SILENT must stay relative-only (absoluteTempC = NaN)
+        //    while isolated-peak carrier phase tracks +5.0 K cleanly despite structure-borne leakage.
         var res25: FmcwChirpProcessor.FmcwFrameResult? = null
         repeat(24) {
             val (l, r) = synthFrame(tempC = 25.0, rightIsFar = true)
-            res25 = proc.pushStereoBlock(l, r, nominalPathLengthM = 0.14, calibratedPathLengthM = calD)
+            res25 = proc.pushStereoBlock(l, r, nominalPathLengthM = trueD, calibratedPathLengthM = trueD)
         }
         val r25 = res25!!
         assertTrue(r25.isLocked)
-        assertEquals("Absolute FMCW T_amb at 25 C", 25.0, r25.absoluteTempC, 0.8)
+        assertTrue("SILENT 17-21 kHz must remain relative-only (absoluteTempC = NaN)", r25.absoluteTempC.isNaN())
 
         val phaseDeltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
             deltaPhiRad = r25.deltaPhaseFromZeroRad,
-            pathLengthM = calD,
+            pathLengthM = trueD,
             freqHz = ChirpBand.SILENT.centerFreqHz,
             refTempC = 20.0
         )
@@ -391,10 +388,10 @@ class FmcwChirpProcessorTest {
         assertTrue("Expected SILENT lock under heavy 0 Hz chassis leakage, SNR=${r.snrDb}", r.isLocked)
         assertTrue("Local-max polarity voting must preserve rightIsFar=true despite strong -f_near skirt", r.rightIsFar)
         assertTrue(
-            "DC notch must prevent 0 Hz leakage skirt from pulling peak down to fSearchMin (~17 Hz), got ${r.smoothedBeatFreqHz}",
-            r.smoothedBeatFreqHz > 28.0
+            "DC notch must prevent 0 Hz leakage skirt from pulling peak down to fSearchMin, got ${r.smoothedBeatFreqHz}",
+            r.smoothedBeatFreqHz > 14.0
         )
-        assertEquals(expectedBeatHz, r.smoothedBeatFreqHz, 4.0)
+        assertEquals(expectedBeatHz, r.smoothedBeatFreqHz, 4.5)
     }
 
     @Test
@@ -430,5 +427,141 @@ class FmcwChirpProcessorTest {
             r.smoothedBeatFreqHz,
             2.0
         )
+    }
+
+    @Test
+    fun fmcwSilent_echo30PctPlus3cmNeverOutputsWrongAbsoluteTemp() {
+        val trueD = 0.150
+        val nearD = 0.030
+        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        for (phaseDeg in doubleArrayOf(0.0, 90.0, 180.0, 270.0)) {
+            val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+            val tx = proc.txWaveform
+            val hal = 900.0
+            val nearAir = periodicFractionalDelay(tx, hal + (nearD / c20) * fs)
+            val farAir = periodicFractionalDelay(tx, hal + ((nearD + trueD) / c20) * fs)
+            val extraSamp = (phaseDeg / 360.0) * (fs / ChirpBand.SILENT.centerFreqHz)
+            val farEcho = periodicFractionalDelay(tx, hal + ((nearD + trueD + 0.03) / c20) * fs + extraSamp)
+
+            var last: FmcwChirpProcessor.FmcwFrameResult? = null
+            repeat(10) {
+                last = proc.pushStereoBlock(
+                    combineWeighted(0.70 to nearAir),
+                    combineWeighted(0.35 to farAir, 0.35 * 0.30 to farEcho),
+                    nominalPathLengthM = trueD,
+                    calibratedPathLengthM = trueD
+                )
+            }
+            assertTrue(
+                "SILENT 17-21 kHz must return NaN absoluteTempC even under 30% +3 cm echo (phase=$phaseDeg)",
+                last!!.absoluteTempC.isNaN()
+            )
+        }
+    }
+
+    @Test
+    fun fmcwWide_echo30PctPlus3cmFlagsMultipathAndRejects14CAbsoluteTemp() {
+        val trueD = 0.150
+        val nearD = 0.032
+        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        for (phaseDeg in doubleArrayOf(0.0, 90.0, 180.0, 270.0)) {
+            val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.WIDE)
+            val tx = proc.txWaveform
+            val hal = 820.0
+            val nearAir = periodicFractionalDelay(tx, hal + (nearD / c20) * fs)
+            val farAir = periodicFractionalDelay(tx, hal + ((nearD + trueD) / c20) * fs)
+
+            // Calibrate cleanly at 20.0 C
+            var calRes: FmcwChirpProcessor.FmcwFrameResult? = null
+            repeat(10) {
+                calRes = proc.pushStereoBlock(
+                    combineWeighted(0.70 to nearAir),
+                    combineWeighted(0.35 to farAir),
+                    nominalPathLengthM = trueD
+                )
+            }
+            val calD = proc.calibratePathLengthM(calRes!!.smoothedBeatFreqHz, refTempC = 20.0)
+            assertTrue("Expected finite clean calibration d", calD.isFinite())
+
+            // Inject 30% echo at +3 cm
+            val extraSamp = (phaseDeg / 360.0) * (fs / ChirpBand.WIDE.centerFreqHz)
+            val farEcho = periodicFractionalDelay(tx, hal + ((nearD + trueD + 0.03) / c20) * fs + extraSamp)
+            var echoRes: FmcwChirpProcessor.FmcwFrameResult? = null
+            repeat(12) {
+                echoRes = proc.pushStereoBlock(
+                    combineWeighted(0.70 to nearAir),
+                    combineWeighted(0.35 to farAir, 0.35 * 0.30 to farEcho),
+                    nominalPathLengthM = trueD,
+                    calibratedPathLengthM = calD
+                )
+            }
+            assertTrue(
+                "WIDE split-half detector must flag 30% +3 cm echo (phase=$phaseDeg, score=${echoRes!!.multipathScoreHz} Hz)",
+                echoRes!!.multipathDetected
+            )
+            assertTrue(
+                "Corrupted WIDE echo frame must return NaN absoluteTempC (phase=$phaseDeg, got ${echoRes!!.absoluteTempC})",
+                echoRes!!.absoluteTempC.isNaN()
+            )
+        }
+    }
+
+    @Test
+    fun fmcw_rejectsSuddenPeakAmplitudeAndPhaseJump() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.030
+        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val nearAir = periodicFractionalDelay(tx, 3950.0 + (nearD / c20) * fs)
+        val farAir = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD) / c20) * fs)
+
+        repeat(10) {
+            proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+        }
+        proc.zeroBaseline()
+        proc.pushStereoBlock(combineWeighted(0.70 to nearAir), combineWeighted(0.35 to farAir), nominalPathLengthM = trueD)
+
+        // Inject a sudden 2x amplitude jump + ~0.5 rad phase shift (via ~1.5 mm path disturbance)
+        val disturbedFar = periodicFractionalDelay(tx, 3950.0 + ((nearD + trueD + 0.0015) / c20) * fs)
+        val glitch = proc.pushStereoBlock(
+            combineWeighted(0.70 to nearAir),
+            combineWeighted(0.70 to disturbedFar),
+            nominalPathLengthM = trueD
+        )
+        assertEquals(
+            "Sudden peak amplitude jump must not permanently walk deltaPhaseFromZeroRad",
+            0.0,
+            glitch.deltaPhaseFromZeroRad,
+            0.05
+        )
+    }
+
+    @Test
+    fun fmcw_windDetectorDistinguishesTurbulentWindFromCoherentRumble() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+        val tx = proc.txWaveform
+        val trueD = 0.150
+        val nearD = 0.030
+        val c20 = CramerAcoustics.speedOfSoundMps(tempC = 20.0, rhFraction = 0.50)
+        val nearAir = periodicFractionalDelay(tx, 700.0 + (nearD / c20) * fs)
+        val farAir = periodicFractionalDelay(tx, 700.0 + ((nearD + trueD) / c20) * fs)
+        val n = proc.frameSamples
+
+        // 1. Coherent distant 60 Hz rumble (in-phase on both mics) -> NOT wind
+        val lCoherent = DoubleArray(n) { k -> 0.70 * nearAir[k] + 0.08 * cos(2.0 * PI * 60.0 * k / fs) }
+        val rCoherent = DoubleArray(n) { k -> 0.35 * farAir[k] + 0.08 * cos(2.0 * PI * 60.0 * k / fs) }
+        proc.pushStereoBlock(lCoherent, rCoherent, nominalPathLengthM = trueD)
+        val coherentRes = proc.pushStereoBlock(lCoherent, rCoherent, nominalPathLengthM = trueD)
+        assertTrue(coherentRes.stereoSeparated)
+        assertFalse("Coherent distant low-frequency sound must not trigger wind flag", coherentRes.windDetected)
+
+        // 2. Uncorrelated turbulent low-frequency wind buffeting on L vs R -> windDetected == true
+        val lWind = DoubleArray(n) { k -> 0.70 * nearAir[k] + 0.09 * cos(2.0 * PI * 37.0 * k / fs) }
+        val rWind = DoubleArray(n) { k -> 0.35 * farAir[k] + 0.09 * cos(2.0 * PI * 89.0 * k / fs + 1.1) }
+        proc.pushStereoBlock(lWind, rWind, nominalPathLengthM = trueD)
+        val windRes = proc.pushStereoBlock(lWind, rWind, nominalPathLengthM = trueD)
+        assertTrue(windRes.stereoSeparated)
+        assertTrue("Uncorrelated low-frequency wind buffeting must trigger wind flag", windRes.windDetected)
     }
 }

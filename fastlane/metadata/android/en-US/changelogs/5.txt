@@ -1,0 +1,8 @@
+v1.0.4 release:
+- Return NaN instead of clamping to -20/60 C in Cramer speed-of-sound inversion; restrict absolute FMCW T_amb to clean WIDE frames only
+- Add split-half chirp multipath echo detector in WIDE mode, peak-amplitude glitch guard, and cross-check acoustic T_amb against battery RC & prior before fusion (dropping confidence and flagging CONFLICT/ECHO on mismatch)
+- Raise near-ultrasonic mode from 14.0-20.5 kHz to 17.0-21.0 kHz (relabeled 17-21K) and honor unmodeled humidity uncertainty (+0.25 K 1-sigma) when hardware hygrometer is absent
+- Add hardware Build.MODEL code & Pixel codename auto-detection (covering mono-speaker phones) with honest Generic Stereo fallback
+- Stop audio RX/TX threads with Status.ERROR on read/write errors instead of spinning forever
+- Keep screen always on while app is visible, auto-disable T_batt on reference input, add SET REF anchor button, and make 12 s WIDE distance calibration atomic with rollback on cancel/failure
+- Require persistent release keystore secrets with apksigner verification and matching SHA-256 checksums; fix Breda et al. (2019) authors and Strata (2017) DOI in paper/README
