@@ -36,14 +36,15 @@ import kotlin.math.sin
  * Production Android Hybrid Acoustic Thermometer Engine (FMCW Chirp + CW Fallback).
  *
  * Dual-mic stereo mode (default when CHANNEL_IN_STEREO is verified at runtime):
- * - SILENT (default): Near-ultrasonic 14.0-20.5 kHz FMCW chirp isolating direct air-borne
- *   propagation from 0 Hz structure-borne chassis leakage and distant room echoes.
+ * - SILENT (default): Near-ultrasonic 17.0-21.0 kHz FMCW chirp (inaudible to most adults at
+ *   low SPL; children and pets may still hear high frequencies). Relative carrier-phase deltaT only.
  * - WIDE (opt-in): Phase-whitened 1.0-21.0 kHz soft white-noise FMCW chirp with 1.7 cm multipath
  *   resolution, regularized reciprocal channel equalization, impulsive burst clamping, brother-peak
- *   MAP multipath selection, and direct Cramer (1993) absolute T_amb once d_STMDD is calibrated.
+ *   MAP multipath selection, split-half multipath gating, and direct Cramer (1993) absolute T_amb
+ *   once d_STMDD is calibrated.
  *
  * Single-mic fallback (mono-only or mono-duplicated stereo HALs):
- * - Automatically falls back to the silent 14.0-20.5 kHz coherent CW I/Q lock-in engine.
+ * - Automatically falls back to the near-ultrasonic 17.0-20.5 kHz coherent CW I/Q lock-in engine.
  *
  * Safety & compatibility:
  * - Auto-mutes when wired/USB/Bluetooth headphones or hearing aids are connected.
@@ -53,6 +54,7 @@ import kotlin.math.sin
  * - Falls back cleanly from 48 kHz to 44.1 kHz and stereo to mono capture if needed.
  * - Probes UNPROCESSED -> CAMCORDER -> VOICE_RECOGNITION audio sources.
  * - Unblocks native AudioTrack/AudioRecord I/O before joining threads on stop().
+ * - Stops with Status.ERROR on AudioRecord/AudioTrack read/write errors (no infinite spin).
  * - Zero fake data: reports IDLE / PERMISSION_DENIED / HEADPHONES_BLOCKED / MUTED / ERROR honestly.
  */
 class AcousticInterferometerEngine(private val context: Context) {
@@ -65,9 +67,13 @@ class AcousticInterferometerEngine(private val context: Context) {
         NONE, MONO, DUAL_MIC
     }
 
+    internal enum class ReadAction {
+        OK, RETRY_ZERO, FATAL_ERROR
+    }
+
     data class AcousticReading(
         val status: Status = Status.IDLE,
-        val carrierFreqHz: Double = 17_250.0,
+        val carrierFreqHz: Double = 19_000.0,
         val snrDb: Double = Double.NaN,
         val deltaPhaseRad: Double = 0.0,
         val deltaTC: Double = 0.0,
@@ -79,11 +85,14 @@ class AcousticInterferometerEngine(private val context: Context) {
         val beatFreqHz: Double = Double.NaN,
         val absoluteTempC: Double = Double.NaN,
         val hasCalibratedDistance: Boolean = false,
-        val windDetected: Boolean = false
+        val windDetected: Boolean = false,
+        val multipathDetected: Boolean = false,
+        val multipathScoreHz: Double = 0.0
     )
 
     companion object {
         const val DEFAULT_PATH_LENGTH_M = 0.14
+        internal const val MAX_CONSECUTIVE_ZERO_READS = 20
         private const val DEFAULT_DUAL_MIC_MONO_SPEAKER_PATH_M = 0.130
         private val SUPPORTED_SAMPLE_RATES = intArrayOf(48_000, 44_100)
         private const val BLOCK_DURATION_MS = 100
@@ -93,9 +102,15 @@ class AcousticInterferometerEngine(private val context: Context) {
         private const val MAX_TX_AMPLITUDE = 0.14
         private const val TWO_PI = 2.0 * PI
         private val SWEEP_FREQS_HZ = doubleArrayOf(
-            14_000.0, 15_000.0, 16_000.0, 17_000.0, 17_500.0, 18_000.0,
-            18_500.0, 19_000.0, 19_500.0, 20_000.0, 20_500.0
+            17_000.0, 17_500.0, 18_000.0, 18_500.0, 19_000.0, 19_500.0, 20_000.0, 20_500.0
         )
+
+        internal fun evaluateReadResult(count: Int, consecutiveZeros: Int): ReadAction = when {
+            count < 0 -> ReadAction.FATAL_ERROR
+            count == 0 && consecutiveZeros + 1 >= MAX_CONSECUTIVE_ZERO_READS -> ReadAction.FATAL_ERROR
+            count == 0 -> ReadAction.RETRY_ZERO
+            else -> ReadAction.OK
+        }
 
         private val EXTERNAL_OUTPUT_TYPES: Set<Int> = buildSet {
             add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
@@ -128,7 +143,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     private val fmcwReinitRequested = AtomicBoolean(false)
     private val zeroGenCounter = AtomicInteger(0)
 
-    @Volatile private var activeFreqHz: Double = 18_000.0
+    @Volatile private var activeFreqHz: Double = 19_000.0
     @Volatile private var activeSampleRateHz: Int = 48_000
     @Volatile private var targetTxAmplitude: Double = BASE_TX_AMPLITUDE
     @Volatile private var refTempC: Double = CramerAcoustics.DEFAULT_REF_TEMP_C
@@ -141,7 +156,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     @Volatile private var activeChirpBand: ChirpBand = ChirpBand.SILENT
     @Volatile private var txModeFmcw: Boolean = false
 
-    @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 18_000.0)
+    @Volatile private var demodulator = LockInDemodulator(sampleRateHz = 48_000, carrierHz = 19_000.0)
     @Volatile private var fmcwProcessor = FmcwChirpProcessor(sampleRateHz = 48_000, band = ChirpBand.SILENT)
     private val lifecycleLock = ReentrantLock()
     private var callbackThread: HandlerThread? = null
@@ -209,6 +224,7 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     fun calibratePathLengthFromBeat(meanBeatFreqHz: Double, knownRefTempC: Double): Double {
+        if (activeChirpBand != ChirpBand.WIDE) return Double.NaN
         if (!meanBeatFreqHz.isFinite() || meanBeatFreqHz <= 1.0 || !knownRefTempC.isFinite()) return Double.NaN
         val proc = fmcwProcessor
         val band = activeChirpBand
@@ -529,6 +545,7 @@ class AcousticInterferometerEngine(private val context: Context) {
         var lastWave: DoubleArray? = null
         var rampGain = 0.0
         var smoothAmp = targetTxAmplitude
+        var consecutiveZeroWrites = 0
         val rampStep = 1.0 / (sampleRateHz * 0.05) // 50 ms soft fade-in
         val ampAlpha = 1.0 / (sampleRateHz * 0.05)
 
@@ -574,9 +591,17 @@ class AcousticInterferometerEngine(private val context: Context) {
                     }
                 }
                 val written = track.write(buf, 0, buf.size, AudioTrack.WRITE_BLOCKING)
-                if (written < 0) {
-                    if (running.get()) stopFromWorker(Status.ERROR)
-                    break
+                when (evaluateReadResult(written, consecutiveZeroWrites)) {
+                    ReadAction.FATAL_ERROR -> {
+                        if (running.get()) stopFromWorker(Status.ERROR)
+                        break
+                    }
+                    ReadAction.RETRY_ZERO -> {
+                        if (!running.get()) break
+                        consecutiveZeroWrites++
+                        runCatching { Thread.sleep(5L) }
+                    }
+                    ReadAction.OK -> consecutiveZeroWrites = 0
                 }
             }
         } catch (_: Throwable) {
@@ -592,8 +617,9 @@ class AcousticInterferometerEngine(private val context: Context) {
         val maxFrames = maxOf(blockSamples, fmcwTargetSamples)
         val rawBuf = ShortArray(if (isStereoStream) maxFrames * 2 else maxFrames)
         val monoFallbackBuf = ShortArray(blockSamples)
-        var settleBlocks = if (isStereoStream) 6 else 0 // ~600 ms settle for FMCW warm-up & averaging
+        var settleBlocks = if (isStereoStream) 12 else 0 // ~1.0 s settle for FMCW EQ & spectral EMA warm-up
         var consecutiveDupStereoBlocks = 0
+        var consecutiveZeroReads = 0
         var lastUnderrunCount = runCatching { audioTrack?.underrunCount ?: 0 }.getOrDefault(0)
 
         try {
@@ -617,7 +643,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                     } else {
                         fmcwProcessor.reset()
                     }
-                    settleBlocks = 6
+                    settleBlocks = 12
                     consecutiveDupStereoBlocks = 0
                 }
 
@@ -637,7 +663,19 @@ class AcousticInterferometerEngine(private val context: Context) {
                     blockSamples
                 }
                 val readCount = readFullBlock(rec, rawBuf, targetReadShorts)
-                if (readCount <= 0) continue
+                when (evaluateReadResult(readCount, consecutiveZeroReads)) {
+                    ReadAction.FATAL_ERROR -> {
+                        if (running.get()) stopFromWorker(Status.ERROR)
+                        return
+                    }
+                    ReadAction.RETRY_ZERO -> {
+                        if (!running.get()) return
+                        consecutiveZeroReads++
+                        runCatching { Thread.sleep(5L) }
+                        continue
+                    }
+                    ReadAction.OK -> consecutiveZeroReads = 0
+                }
 
                 val effPathM = effectivePathLengthM()
                 if (isStereoStream && txModeFmcw && activeCaptureMode == CaptureMode.DUAL_MIC) {
@@ -683,7 +721,9 @@ class AcousticInterferometerEngine(private val context: Context) {
                             beatFreqHz = res.smoothedBeatFreqHz,
                             absoluteTempC = Double.NaN,
                             hasCalibratedDistance = calibratedPathLengthM.isFinite(),
-                            windDetected = res.windDetected
+                            windDetected = res.windDetected,
+                            multipathDetected = res.multipathDetected,
+                            multipathScoreHz = res.multipathScoreHz
                         )
                         continue
                     }
@@ -711,7 +751,9 @@ class AcousticInterferometerEngine(private val context: Context) {
                         beatFreqHz = res.smoothedBeatFreqHz,
                         absoluteTempC = res.absoluteTempC,
                         hasCalibratedDistance = calibratedPathLengthM.isFinite(),
-                        windDetected = res.windDetected
+                        windDetected = res.windDetected,
+                        multipathDetected = res.multipathDetected,
+                        multipathScoreHz = res.multipathScoreHz
                     )
                     continue
                 }
@@ -786,13 +828,35 @@ class AcousticInterferometerEngine(private val context: Context) {
         monoBuf: ShortArray,
         isStereoStream: Boolean
     ) {
-        var bestFreq = 18_000.0
+        var bestFreq = 19_000.0
         var bestSnr = -100.0
-        val probeDemod = LockInDemodulator(sampleRateHz = sampleRateHz, carrierHz = 18_000.0)
+        var zeroReads = 0
+        val probeDemod = LockInDemodulator(sampleRateHz = sampleRateHz, carrierHz = 19_000.0)
+        val monoReadShorts = if (isStereoStream) monoBuf.size * 2 else monoBuf.size
+
+        fun readChecked(): Int {
+            while (running.get()) {
+                val n = readFullBlock(rec, rawBuf, monoReadShorts)
+                when (evaluateReadResult(n, zeroReads)) {
+                    ReadAction.FATAL_ERROR -> {
+                        if (running.get()) stopFromWorker(Status.ERROR)
+                        return -1
+                    }
+                    ReadAction.RETRY_ZERO -> {
+                        zeroReads++
+                        runCatching { Thread.sleep(5L) }
+                    }
+                    ReadAction.OK -> {
+                        zeroReads = 0
+                        return n
+                    }
+                }
+            }
+            return -1
+        }
 
         activeFreqHz = SWEEP_FREQS_HZ[0]
-        readFullBlock(rec, rawBuf)
-        readFullBlock(rec, rawBuf)
+        if (readChecked() < 0 || readChecked() < 0) return
 
         for (f in SWEEP_FREQS_HZ) {
             if (!running.get()) return
@@ -806,22 +870,20 @@ class AcousticInterferometerEngine(private val context: Context) {
                 captureMode = CaptureMode.MONO,
                 chirpBand = activeChirpBand
             )
-            readFullBlock(rec, rawBuf)
-            readFullBlock(rec, rawBuf)
-            val n = readFullBlock(rec, rawBuf)
-            if (n > 0) {
-                probeDemod.setCarrierFreq(f)
-                val res = if (isStereoStream) {
-                    val frames = (n / 2).coerceAtMost(monoBuf.size)
-                    for (i in 0 until frames) monoBuf[i] = rawBuf[i * 2]
-                    probeDemod.processPcm16(monoBuf, frames)
-                } else {
-                    probeDemod.processPcm16(rawBuf, n)
-                }
-                if (res.snrDb > bestSnr) {
-                    bestSnr = res.snrDb
-                    bestFreq = f
-                }
+            if (readChecked() < 0 || readChecked() < 0) return
+            val n = readChecked()
+            if (n < 0) return
+            probeDemod.setCarrierFreq(f)
+            val res = if (isStereoStream) {
+                val frames = (n / 2).coerceAtMost(monoBuf.size)
+                for (i in 0 until frames) monoBuf[i] = rawBuf[i * 2]
+                probeDemod.processPcm16(monoBuf, frames)
+            } else {
+                probeDemod.processPcm16(rawBuf, n)
+            }
+            if (res.snrDb > bestSnr) {
+                bestSnr = res.snrDb
+                bestFreq = f
             }
         }
         activeFreqHz = bestFreq

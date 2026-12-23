@@ -1,27 +1,49 @@
-# MobileThermo v1.0.0 — Multi-Generation Audit & Verification Report
+# MobileThermo v1.0.4 — Audit Remediation & Verification Report
 
-## Swarm Architecture Summary
-- **Team 1 (10 core specialists + 1 repurposed Web Hardware-Capabilities Researcher):**
-  - Researched Cramer (1993) moist-air acoustics, Davis (1992) CIPM-81/91 vapor pressure, ZOH Thermal-RC Kalman deconvolution, Android AudioTrack/AudioRecord ultrasonic DSP, Jetpack Compose obsidian telemetry UI, scientific LaTeX manuscript, GitHub CI/CD, adaptive icons/Fastlane metadata, JVM physics tests, and Android 7.0–15 security/compatibility.
-  - **Web Hardware-Capabilities Researcher** verified Android ADPF `PowerManager.getThermalHeadroom(0)` (API 30+, 10 s rate limit) + `getThermalHeadroomThresholds()` (API 35+), stock `AudioFlinger` 48 kHz ceiling (PowerPhone), empirical `20.6 kHz` smartphone microphone/speaker roll-off floor, and explicitly ruled out unrooted-inaccessible proxies (Pixel `FAR_INFRARED_TEMPERATURE`, TCXO/IMU bias drift, barometer die temp).
-- **Team 2 Generation 1 (Initial Audit → Round-2 Remediation):**
-  - Identified and remediated: unbounded phase accumulator precision → wrapped `Double` phase accumulators + Hann window + lock-free `AtomicBoolean` `zeroBaseline()`; `5,000 µA` idle current misclassification → `4,500` threshold + sticky session µA override; Kalman covariance stability → Joseph-form update + PSD clamping; continuous plug/unplug self-heat model; acoustic relock re-anchoring & smooth `effectiveR` blend; TX wrapped phase accumulator & stop-before-join audio shutdown; `Set<Int>` `EXTERNAL_OUTPUT_TYPES` & `Status.MUTED`; `ThermalRcEngine` `@Volatile BatterySnapshot` + `stateLock` synchronization; `MainActivity` `onStart()`/`onStop()` hard-stop of ultrasound/IMU; `Dispatchers.IO` CSV export with 24h pruning & `ClipData`; `SWEEP` permission flow (`rememberSaveable`); terse `CARRIER · SNR` status codes; 48dp touch targets & TalkBack semantics; landscape two-pane layout; pre-allocated `WaveformCanvas` paths; `data_extraction_rules.xml`, `<monochrome>` adaptive icon, strict `lint { abortOnError = true }`, real continuous-time RK4 thermal plant test, and exact Cramer Table 1/2 alignment in the LaTeX paper.
-- **Team 2 Generation 2 (Fresh Memoryless Auditors → Round-3 Polish):**
-  - **5/8 slices PASSED outright** (`Acoustic Physics`, `Audio Engine`, `Minimalist Compose UI`, `QA Unit Test Suite`, `Security/Manifest/Lint/Branding/Fastlane`) with 0 P0 / 0 P1 defects.
-  - **3/8 slices flagged 4 final surgical P1 items (0 P0s)**, all resolved and re-verified in Round 3:
-    1. Added `.isFinite()` guards on `dtSec`, `rcVarianceC2`, and `minutesSinceCal` in `ThermalRcModel.kt`.
-    2. Added `if (!hasMotionSensor) return` fail-closed guard in `MotionGateEngine.evaluateThrottled()`.
-    3. Synced paper & README to exact test count (`16`), exact Table II RSS (`0.44 K`), and extended `14.0–20.5 kHz` sweep band.
-    4. Updated `AcousticInterferometerEngine.kt` KDoc frequency range to `14.0–20.5 kHz`.
+## v1.0.4 Audit Remediation Summary (Claude Sonnet 5.6 Audit + User Feedback)
 
-## Final Round-3 Verification Results
-- **Unit Tests (`./gradlew testDebugUnitTest`):** **16 / 16 PASSED** (0 failures, 0 errors)
-  - `AcousticPhysicsTest`: 9/9 (Cramer `c` & `dc/dT`, humidity sensitivity, input clamping, `+1.0 K` / `-2.5 K` / `0 K` recovery, `±π` unwrap, 10.08M-sample wrapped-phase precision, `-100.0 dB` silent lock)
-  - `SensorFusionTest`: 4/4 (fast transient bounds, unlock/relock continuity, `zeroDeltaT()`, finite outputs on separate instances)
-  - `ThermalRcModelTest`: 3/3 (`5,000 µA` idle + OEM units, continuous-time RK4 plant convergence, charging variance inflation + NaN + reset)
-- **Android Lint (`./gradlew lintDebug`, `abortOnError = true`, `lintVitalRelease`):** **PASSED (0 errors)**
+### High-Priority Fixes
+1. **Multipath Echoes, 60 °C Rail Clamping & Overconfident Fusion**
+   - `CramerAcoustics.kt`: `tempFromSpeedOfSoundC` and `tempFromSpeedOfSoundAtFixedXwC` now enforce exact `[-20, 60] °C` domain bounds and post-convergence residual `<= 0.05 m/s`, returning `Double.NaN` instead of rail-clamping.
+   - `FmcwChirpProcessor.kt`: Restricted direct beat-frequency `absoluteTempC` strictly to clean, multipath-free `WIDE` (`1–21 kHz`) frames inside `(-19.5, 55.0) °C` (`SILENT` `17–21 kHz` is relative-only carrier-phase `ΔT`). Added a joint split-half (`±18 Hz`) + zero-O(N) Hann-mainlobe residual multipath detector (`WIDE_MULTIPATH_SPLIT_HZ = 1.50`, `WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65`, `WIDE_MULTIPATH_MAINLOBE_RES = 0.105`), tightened `MAX_PHASE_STEP_RAD = 0.65`, added 40% peak-amplitude jump glitch gating, and added a `SILENT` polarity-voting low-frequency floor to reject DC-notch rebound skirts.
+   - `ThermalRcModel.kt`: Added railed-value, battery/HW cross-check, and prior Mahalanobis innovation gates; tightened `acousticDeltaStepC` clamp to `±1.6`; moderated `acousticTrustScale` with pullback beyond `4 °C` from RC; added `sigmaHumidity = 0.25 K` (when no hardware hygrometer), `sigmaMultipath = 1.50 K`, and `sigmaConflict`; capped confidence `<= 45` on conflict/multipath.
+2. **Phone Auto-Detection & Honest Fallback**
+   - `DeviceHardwareCatalog.kt`: Switched `DEFAULT_PROFILE_ID` from `redmi_note_13` to `generic_stereo` (with amber `SET MODEL` badge in UI when unmatched). Added popular mono-speaker & flagship built-in profiles and 122 `Build.MODEL` / Pixel `Build.DEVICE` prefix mappings (all validated against `hardware/phone_profiles.json`).
+3. **Mic/TX Thread Infinite Spin Guard**
+   - `AcousticInterferometerEngine.kt`: Added testable `ReadAction` / `evaluateReadResult(count, consecutiveZeros)` (`MAX_CONSECUTIVE_ZERO_READS = 20`) and fixed `runRxLoop`, `performMonoCarrierSweep`, and `runTxLoop` to stop cleanly with `Status.ERROR` instead of spinning on read/write errors.
+4. **Release Signing & Checksums**
+   - `app/build.gradle.kts` (`versionCode = 5`, `versionName = "1.0.4"`, V1/V2/V3 signing enabled) and `.github/workflows/release.yml`: fails fast unless all 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, verifies signatures via `apksigner verify --verbose --print-certs`, enforces strict permission allowlist, and publishes signed release APK + paper PDF + matching `SHA256SUMS.txt`. Deleted stale `apk/SHA256SUMS.txt`.
+5. **Paper Citations**
+   - Fixed Ref [5] (`breda2019hotornot`) to remove fabricated author "A. S. Iyer" and list all 7 true authors (J. Breda, A. Trivedi, C. Wijesundara, P. Bovornkeeratiroj, D. Irwin, P. Shenoy, J. Taneja) with DOI `10.1145/3360322.3360856`.
+   - Fixed Ref [4] (`yun2017strata`) DOI from `10.1145/3117811.3117824` to `10.1145/3081333.3081356`.
+
+### Additional Fixes & User Feedback
+6. **Atomic Distance Calibration & `SET REF` vs `CAL d` Split:** `MobileThermoViewModel.kt` and `ThermoDashboardScreen.kt` split offline reference anchoring (`SET REF`, works on mono capture) from atomic 12 s `WIDE` `d_STMDD` calibration (`CAL d`, snapshots state, aborts on mono/error/cancel, requires `>= 8` beats with IQR `<= 3%`, writes `SharedPreferences` only on success, full rollback on failure/cancel/background, scoped `CAL ERR` badge).
+7. **Audible `SILENT` Band Raised:** Raised `ChirpBand.SILENT` from `14.0–20.5 kHz` to `17.0–21.0 kHz` (renamed UI pill to `17-21K`) and disclosed that children and pets may still perceive high frequencies.
+8. **Humidity & Pressure Defaults Disclosed:** Removed contradictory "no hardcoded fallbacks" claims; disclosed standard indoor ISO assumptions (`50% RH`, `1013.25 hPa`, `420 ppm CO2`) when hardware sensors are absent, penalized `U95` with `sigmaHumidity = 0.25 K`, and recorded RH/P provenance plus `multipath_detected` / `sensor_conflict` columns in CSV exports.
+9. **Dead Code Removal:** Removed unused `StereoSweepAnalyzer` / `StereoBinProbe` / `StereoSweepSummary` / stereo CW helpers, `DriftCalibrator` + `DriftCalibratorTest`, and `SensorFusionFilter.seedFromAutoThermalRc`.
+10. **Keep Screen Always On In-App:** Unconditional `FLAG_KEEP_SCREEN_ON` in `MainActivity.onCreate` (verified by `ZeroSensorDriftScreenshotTest`).
+11. **Auto-Disable `T_batt` on User Reference Input:** Both `SET REF` and active `CAL d` automatically disable `thermalRcEnabled`.
+12. **AC-Induced `T_amb` Drift Mitigation:** Removed `acoustic.absoluteTempC` feedback from `refTemp` environmental context and added battery/HW/prior cross-check and conflict warnings in fusion and UI (plus honest disclosure in paper/README regarding strong HVAC transients).
+
+## Final v1.0.4 Verification Results
+- **Unit & Robolectric Tests (`./gradlew testDebugUnitTest --rerun-tasks`):** **57 / 57 PASSED** (`0` failures, `0` errors, `0` skipped)
+  - `AcousticPhysicsTest`: 15/15 (Cramer speed/humidity, NaN out-of-range guards, mono CW lock-in, `±π` unwrap, 10.08M-sample wrapped-phase precision)
+  - `FmcwChirpProcessorTest`: 13/13 (Radix-2 FFT, `SILENT` relative-only & heavy-leakage polarity voting, `WIDE` 16 °C/25 °C echo & brother-peak MAP rejection, 30% `+3 cm` echo multipath flagging/rejection, amplitude-jump gating, wind detection)
+  - `SensorFusionTest`: 12/12 (fast transient bounds, relock continuity, railed-value/conflict/multipath cross-checks, confidence caps, `zeroDeltaT()`)
+  - `ThermalRcModelTest`: 6/6 (`5,000 µA` idle + OEM units, RK4 plant convergence, `BatteryEquilibriumTracker`, charging variance inflation, NaN & reset)
+  - `DeviceHardwareCatalogTest`: 5/5 (`generic_stereo` default, JSON parsing, 4,900+ phone catalog load, 122-prefix `Build.MODEL` / `Build.DEVICE` auto-matching)
+  - `ZeroSensorDriftScreenshotTest`: 3/3 (zero-sensor fail-closed, `FLAG_KEEP_SCREEN_ON`, static battery stability, atomic `CAL d` rollback & `SET REF` auto-`T_batt` off)
+  - `AcousticReadGuardTest`: 2/2 (RX/TX fatal error & consecutive zero-read stop guard)
+  - `MotionGateEngineTest`: 1/1 (fail-closed without IMU sensors)
+- **Android Lint (`./gradlew lintDebug lintVitalRelease`, `abortOnError = true`):** **PASSED (0 errors)**
 - **APK Builds (`assembleDebug` & R8-minified `assembleRelease`):**
-  - `apk/MobileThermo-debug.apk`: Installable debug-signed APK (`apksigner verify`: **Verifies**, APK Signature Scheme v2).
-  - `apk/MobileThermo-release-unsigned.apk`: R8-minified + resource-shrunk release APK (`862 KB`).
-  - `aapt2 dump badging`: **ZERO `INTERNET` permission**, `minSdk 24`, `targetSdk 35`, `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
-- **Scientific Paper (`paper/MobileThermo_Paper.pdf`):** 3-page two-column LaTeX PDF compiled cleanly via `pdflatex` with full PDF metadata and verified peer-reviewed DOIs.
+  - `app/build/outputs/apk/debug/app-debug.apk`: `9.4 MB` (`com.mobilethermo.app.debug`, `versionCode 5`, `versionName 1.0.4-debug`, `targetSdk 35`)
+  - `app/build/outputs/apk/release/app-release-unsigned.apk`: `1.1 MB` (`com.mobilethermo.app`, `versionCode 5`, `versionName 1.0.4`, `targetSdk 35`; signed in GitHub Actions release workflow using persistent keystore secrets)
+  - `aapt2 dump badging` (both APKs): **ONLY** `android.permission.RECORD_AUDIO`, `android.permission.INTERNET` (read-only GitHub catalog sync), and `com.mobilethermo.app(.debug).DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`; ABIs `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
+- **Scientific Paper (`paper/MobileThermo_Paper.pdf`):** 3-page two-column LaTeX PDF compiled cleanly via `pdflatex` with corrected Refs [4] & [5] and updated v1.0.4 methodology/test count.
+  - SHA-256 (`SHA256SUMS.txt`): `ba6de8cded0bbcebebf0cba7465816600c942ecb37cd89ae375d51d13a3662fc`
+- **Physical Testing Note:** Echo rejection results are validated on synthetic dual-mic waveforms rather than physical phones; laboratory thermal-chamber validation remains future work.
+
+## Historical v1.0.0 Summary
+MobileThermo v1.0.0 established the initial Cramer (1993) / Davis (1992) acoustic phase model, Joseph-form ZOH Thermal-RC Kalman filter, IMU 450 ms calm-dwell motion gate, Compose HUD, ADPF headroom integration, `minSdk 24`–`targetSdk 35` strict lint baseline, and initial 16-test pure-JVM suite (without `INTERNET` permission prior to optional GitHub catalog sync added in later v1.0.x releases).

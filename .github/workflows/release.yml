@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach APKs to (e.g. v1.0.1)"
+        description: "Release tag to build and attach APKs to (e.g. v1.0.4)"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   release:
-    name: Build, Verify & Upload APKs to GitHub Release
+    name: Build, Sign, Verify & Upload Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -41,6 +41,34 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
 
+      - name: Require persistent release signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
+          [ -z "$ANDROID_KEY_ALIAS" ] && MISSING="$MISSING ANDROID_KEY_ALIAS"
+          [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING="$MISSING ANDROID_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: Missing required release signing secret(s):$MISSING"
+            echo "Refusing to publish an unsigned release APK or ephemeral-keyed debug APK."
+            echo "Generate one persistent keystore and upload all 4 GitHub Actions secrets:"
+            echo "  keytool -genkeypair -v -keystore release.keystore -alias mobilethermo -keyalg RSA -keysize 4096 -validity 10000"
+            echo "  base64 -w0 release.keystore | gh secret set ANDROID_KEYSTORE_BASE64"
+            echo "  gh secret set ANDROID_KEYSTORE_PASSWORD"
+            echo "  gh secret set ANDROID_KEY_ALIAS"
+            echo "  gh secret set ANDROID_KEY_PASSWORD"
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          echo "Persistent release signing keystore configured."
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -59,63 +87,52 @@ jobs:
       - name: Run strict Android Lint
         run: ./gradlew lintDebug --stacktrace
 
-      - name: Decode optional release signing keystore
+      - name: Build Signed R8-Minified Release APK
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
-            echo "Release signing keystore configured."
-          else
-            echo "No RELEASE_KEYSTORE_BASE64 secret set; building unsigned release APK."
-          fi
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
 
-      - name: Build Debug & R8-Minified Release APKs
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: ./gradlew assembleDebug assembleRelease --stacktrace
-
-      - name: Verify strict permission allowlist in built APKs
+      - name: Verify APK signature & strict permission allowlist
+        shell: bash
         run: |
-          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
           RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$RELEASE_APK" ]; then
-            RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            echo "ERROR: Signed release APK not found at $RELEASE_APK"
+            exit 1
           fi
-          for APK in app/build/outputs/apk/debug/app-debug.apk "$RELEASE_APK"; do
-            echo "Inspecting $APK..."
-            PERMS=$("$AAPT2" dump badging "$APK" | grep "^uses-permission:" || true)
-            echo "$PERMS"
-            UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
-            if [ -n "$UNEXPECTED" ]; then
-              echo "ERROR: Unexpected permission outside allowlist detected in $APK:"
-              echo "$UNEXPECTED"
-              exit 1
-            fi
-          done
-          "$AAPT2" dump badging app/build/outputs/apk/debug/app-debug.apk | head -n 15
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
 
-      - name: Package release artifacts & SHA-256 checksums
+          echo "Verifying APK signature with apksigner..."
+          "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
+
+          echo "Inspecting permissions in $RELEASE_APK..."
+          PERMS=$("$AAPT2" dump badging "$RELEASE_APK" | grep "^uses-permission:" || true)
+          echo "$PERMS"
+          UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "ERROR: Unexpected permission outside allowlist detected in $RELEASE_APK:"
+            echo "$UNEXPECTED"
+            exit 1
+          fi
+          "$AAPT2" dump badging "$RELEASE_APK" | head -n 15
+
+      - name: Package signed release artifacts & SHA-256 checksums
+        shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/MobileThermo-${TAG}-debug.apk"
-          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk "dist/MobileThermo-${TAG}-release.apk"
-          else
-            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/MobileThermo-${TAG}-release-unsigned.apk"
-          fi
+          cp app/build/outputs/apk/release/app-release.apk "dist/MobileThermo-${TAG}-release.apk"
           if [ -f paper/MobileThermo_Paper.pdf ]; then
             cp paper/MobileThermo_Paper.pdf "dist/MobileThermo_Paper.pdf"
           fi
-          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          (cd dist && sha256sum *.apk *.pdf > SHA256SUMS.txt 2>/dev/null || sha256sum *.apk > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
-      - name: Upload APKs & Paper to GitHub Release
+      - name: Upload Signed Release APK & Paper to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -123,7 +140,6 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/MobileThermo-${{ steps.meta.outputs.tag }}-debug.apk
-            dist/MobileThermo-${{ steps.meta.outputs.tag }}-release*.apk
+            dist/MobileThermo-${{ steps.meta.outputs.tag }}-release.apk
             dist/MobileThermo_Paper.pdf
             dist/SHA256SUMS.txt

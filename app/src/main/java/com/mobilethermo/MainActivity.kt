@@ -8,7 +8,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -26,17 +25,10 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             ThermoTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val keepScreenOn = uiState.acousticEnabled || uiState.isCalibrating
-                LaunchedEffect(keepScreenOn) {
-                    if (keepScreenOn) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                }
                 ThermoDashboardScreen(
                     state = uiState,
                     onToggleUnit = viewModel::toggleUnit,
@@ -45,10 +37,12 @@ class MainActivity : ComponentActivity() {
                     onSweep = viewModel::triggerCarrierSweep,
                     onAcousticToggle = viewModel::setAcousticEnabled,
                     onThermalRcToggle = viewModel::setThermalRcEnabled,
-                    onAcousticDenied = viewModel::onAcousticPermissionDenied,
+                    onAcousticDenied = { viewModel.onAcousticPermissionDenied(fromCalibration = false) },
+                    onCalibrationPermissionDenied = { viewModel.onAcousticPermissionDenied(fromCalibration = true) },
                     onCancelCalibration = viewModel::cancelCalibration,
                     onClearCalibration = viewModel::clearCalibration,
                     onApplyReferenceTemp = viewModel::applyReferenceTemperature,
+                    onApplyReferenceAnchor = viewModel::applyReferenceAnchorOnly,
                     onSelectDeviceProfile = viewModel::selectDeviceProfile,
                     onSyncCatalog = { viewModel.syncCatalogFromGitHub(silent = false) },
                     onExportCsv = {

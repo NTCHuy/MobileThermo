@@ -28,16 +28,16 @@
 
 | Pillar | Implementation | 
 | ----- | ----- | 
-| **Offline-First & Zero Telemetry** | Ships with a compact built-in list of popular phones (auto-matching your device via `Build.MODEL`, defaulting to **Redmi Note 13**) so it works out of the box offline. Uses `INTERNET` solely to fetch `hardware/phone_profiles.json` (4,937 Android phone geometry/material presets derived from GSMArena specs) from GitHub over HTTPS with 24 h TTL & ETag caching — zero analytics, zero cloud upload, and audio stays strictly transient in RAM. | 
-| **Zero Fake Data** | Displays `--` whenever a sensor is unavailable and reports explicit hardware states (`HP LOCK`, `NO MIC`, `MUTED`, `SETTLE`, `SWEEP`, `ERR`, `OFF`). No hardcoded fallbacks or synthetic telemetry. | 
-| **Universal Android Support** | Supports `minSdk 24` (Android 7.0) through `targetSdk 35` (Android 15) (pure Kotlin/Compose), with automatic bonuses when hardware `TYPE_AMBIENT_TEMPERATURE`, `TYPE_RELATIVE_HUMIDITY`, or `TYPE_PRESSURE` sensors are present. | 
-| **Acoustic Safety Interlocks** | Emits volume-normalized, low-SPL ($\le -17\text{ to }-31\text{ dBFS}$) near-ultrasonic carriers (`14.0–20.5 kHz`), prefers dual-mic differential capture (`CHANNEL_IN_STEREO`) with automatic mono fallback, auto-mutes via `AudioDeviceCallback` when wired/USB/Bluetooth headphones or hearing aids connect, and hard-stops TX/RX in `onStop()`. | 
+| **Offline-First & Zero Telemetry** | Ships with a built-in list of popular stereo & mono-speaker phones (122 `Build.MODEL` / `Build.DEVICE` mappings; falls back honestly to **Generic Stereo** with a `SET MODEL` badge when unmatched). Uses `INTERNET` solely to fetch `hardware/phone_profiles.json` (4,937 Android phone geometry/material presets derived from GSMArena specs) from GitHub over HTTPS with 24 h TTL & ETag caching — zero analytics, zero cloud upload, and audio stays strictly transient in RAM. | 
+| **Honest Uncertainty & Provenance** | Displays `--` whenever a sensor is unavailable and reports explicit hardware states (`HP LOCK`, `NO MIC`, `MUTED`, `SETTLE`, `SWEEP`, `CAL ERR`, `CONFLICT`, `ECHO`, `ERR`, `OFF`). When hardware humidity or pressure sensors are absent, Cramer (1993) assumes standard indoor ISO defaults (`50% RH`, `1013.25 hPa`, `420 ppm CO2`), adds $\sigma_{\mathrm{RH}} = 0.25\text{ K}$ to $U_{95}$, and records sensor provenance in CSV exports. | 
+| **Universal Android Support** | Supports `minSdk 24` (Android 7.0) through `targetSdk 35` (Android 15) (pure Kotlin/Compose), keeps the screen awake in-app, auto-disables `T_batt` when a user inputs a reference temperature, and uses hardware `TYPE_AMBIENT_TEMPERATURE`, `TYPE_RELATIVE_HUMIDITY`, or `TYPE_PRESSURE` sensors when present. | 
+| **Acoustic Safety Interlocks** | Emits volume-normalized, low-SPL ($\le -17\text{ to }-31\text{ dBFS}$) near-ultrasonic carriers (`17.0–21.0 kHz`, inaudible to most adults though children and pets may hear high frequencies), keeps `SILENT` relative-only while restricting absolute $T_{\mathrm{amb}}$ and atomic 12 s $d_{\mathrm{STMDD}}$ calibration to multipath-gated `WIDE` (`1–21 kHz`), auto-mutes via `AudioDeviceCallback` on external audio devices, stops cleanly with `Status.ERROR` on repeated RX/TX errors, and hard-stops TX/RX in `onStop()`. | 
 
 ## System Architecture
 
 ```mermaid
 flowchart LR
-    A["Hybrid FMCW / CW Engine<br/>SILENT 14–20.5 kHz · WIDE 1–21 kHz<br/>Cramer (1993) + CIPM-81/91"] --> F
+    A["Hybrid FMCW / CW Engine<br/>SILENT 17–21 kHz · WIDE 1–21 kHz<br/>Cramer (1993) + CIPM-81/91"] --> F
     B["IMU Motion Gate<br/>25-Sample Linear Accel Var<br/>+ Gyro + 450 ms Calm Dwell"] --> F
     C["Thermal-RC Kalman Filter<br/>Battery T_b, I, V, Brightness<br/>ADPF Headroom (API 30+/35)"] --> F
     F["Complementary Sensor Fusion<br/>ΔT, T_amb, Confidence & U_95"] --> U["Minimalist Obsidian HUD<br/>Jetpack Compose + Dual-Trace<br/>Canvas Oscilloscope + CSV"]
@@ -53,19 +53,19 @@ flowchart LR
 
 | Path | Role | 
 | ----- | ----- | 
-| [app/src/main/java/com/mobilethermo/physics/](app/src/main/java/com/mobilethermo/physics/) | Pure-Kotlin AcuTe+ dual-mic FMCW chirp processor (`SILENT` & phase-whitened `WIDE`), `Radix2Fft`, Cramer (1993) moist-air acoustics with exact nonlinear inversion, mono CW fallback lock-in DSP, `BatteryEquilibriumTracker` (`SETTLE` → `LOCKED`), Joseph-form Thermal-RC Kalman filter, and hardware catalog | 
-| [app/src/main/java/com/mobilethermo/engine/](app/src/main/java/com/mobilethermo/engine/) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` hybrid FMCW/CW engine (`CHANNEL_IN_STEREO` dual-mic with mono-CW fallback, `LEFT_ONLY` speaker routing, volume-adaptive low-SPL TX), battery/ADPF thermal engine, IMU motion gate, and ETag-cached GitHub catalog sync | 
-| [app/src/main/java/com/mobilethermo/ui/](app/src/main/java/com/mobilethermo/ui/) | Minimalist obsidian Jetpack Compose telemetry dashboard and dual-trace `Canvas` oscilloscope | 
-| [app/src/test/java/com/mobilethermo/](app/src/test/java/com/mobilethermo/) | Deterministic JVM JUnit4 & Robolectric verification suite (physics, RK4 thermal plant, drift calibrator, catalog matching, and zero-sensor UI checks) | 
+| [app/src/main/java/com/mobilethermo/physics/](app/src/main/java/com/mobilethermo/physics/) | Pure-Kotlin AcuTe+ dual-mic FMCW chirp processor (`SILENT` relative-only & phase-whitened `WIDE` with multipath gating), `Radix2Fft`, Cramer (1993) moist-air acoustics with NaN out-of-range inversion, mono CW fallback lock-in DSP, `BatteryEquilibriumTracker` (`SETTLE` → `LOCKED`), Joseph-form Thermal-RC Kalman filter with cross-checks, and 122-prefix hardware catalog | 
+| [app/src/main/java/com/mobilethermo/engine/](app/src/main/java/com/mobilethermo/engine/) | Full-duplex 48 / 44.1 kHz `AudioTrack`/`AudioRecord` hybrid FMCW/CW engine (`CHANNEL_IN_STEREO` dual-mic with mono-CW fallback, `LEFT_ONLY` speaker routing, volume-adaptive low-SPL TX, fail-closed RX/TX error handling), battery/ADPF thermal engine, IMU motion gate, and ETag-cached GitHub catalog sync | 
+| [app/src/main/java/com/mobilethermo/ui/](app/src/main/java/com/mobilethermo/ui/) | Minimalist obsidian Jetpack Compose telemetry dashboard, `SET REF` / atomic `CAL d` dialog, and dual-trace `Canvas` oscilloscope | 
+| [app/src/test/java/com/mobilethermo/](app/src/test/java/com/mobilethermo/) | Deterministic 57-test JVM JUnit4 & Robolectric verification suite (physics, FMCW multipath rejection, RK4 thermal plant, RX/TX error guards, catalog matching, atomic calibration rollback, and zero-sensor UI checks) | 
 | [paper/](paper/) | Typeset 3-page scientific paper ([MobileThermo_Paper.pdf](paper/MobileThermo_Paper.pdf) & [MobileThermo_Paper.tex](paper/MobileThermo_Paper.tex)) | 
 | [docs/](docs/) | [Architecture](docs/ARCHITECTURE.md), [Branding](docs/BRANDING.md), and visual assets | 
-| [AUDIT_REPORT.md](AUDIT_REPORT.md) | Historical v1.0.0 multi-generation engineering & physics audit log | 
+| [AUDIT_REPORT.md](AUDIT_REPORT.md) | v1.0.4 audit remediation & verification report (with historical v1.0.0 summary) | 
 
 ## Quick Start & Build
 
 ### Download Prebuilt APK
 
-Grab the latest verified debug or R8-minified release APK from [GitHub Releases](https://github.com/NTCHuy/MobileThermo/releases).
+Grab the latest signed R8-minified release APK from [GitHub Releases](https://github.com/NTCHuy/MobileThermo/releases).
 
 ### Build & Test from Source
 
@@ -121,7 +121,7 @@ cd MobileThermo
 
 #### Abstract
 
-Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-first Android application (API 24–35; on-device sensing with optional read-only HTTPS device-catalog sync and zero telemetry upload) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) continuous-wave (CW) near-ultrasonic acoustic phase interferometry (14.0–20.5 kHz) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis and acoustic relock re-anchoring protects the phase channel from hand-motion Doppler artifacts. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM synthetic waveform and continuous-time RK4 verification suite, and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
+Commodity smartphones rarely include dedicated ambient temperature sensors, yet nearly all devices possess a loudspeaker, microphone, battery thermistor, power-management telemetry, and an inertial measurement unit (IMU). We present **MobileThermo**, an open-source, offline-first Android application (API 24–35; on-device sensing with optional read-only HTTPS device-catalog sync and zero telemetry upload) that detects surrounding ambient temperature changes ($\Delta T$) using only ordinary smartphone components. MobileThermo fuses two physically complementary sensing channels: (1) near-ultrasonic dual-mic FMCW / CW acoustic phase interferometry (`SILENT` 17.0–21.0 kHz, relative-only; opt-in `WIDE` 1.0–21.0 kHz for absolute $d_{\mathrm{STMDD}}$ calibration and multipath-gated $T_{\mathrm{amb}}$) governed by the exact Cramer (1993) moist-air sound-speed equation and Davis (1992) CIPM-81/91 water-vapor model, yielding $S_\phi = 0.0784\text{ rad/K}$ ($4.49^\circ/\text{K}$) and an unambiguous $2\pi$ span of $80.2\text{ K}$ at $L = 14\text{ cm}, f_0 = 18\text{ kHz}, T_0 = 20^\circ\text{C}$; and (2) a Joseph-form zero-order-hold (ZOH) two-state Thermal-RC Kalman filter that deconvolves electrical self-heating from battery thermistor readings to anchor slow thermal drift. An IMU motion and posture gate with 450 ms calm-dwell hysteresis, multipath/out-of-range rejection, and battery cross-checks protect the acoustic channel. Under an explicit analytical error budget at 30 dB post-integration SNR, the combined $1\sigma$ indoor relative uncertainty is $0.44\text{ K}$. We detail the exact thermodynamic derivation, Android audio/sensor architecture, deterministic pure-JVM and Robolectric verification suite (57 tests), and physical confounders (humidity, airflow, multipath). No fabricated laboratory data are reported; physical chamber validation remains future work.
 
 #### 1. Introduction
 
@@ -129,11 +129,11 @@ Ambient air temperature is among the most fundamental physical variables for hum
 
 MobileThermo unifies these two modalities in a transparent, reproducible, offline-first Android instrument built in Kotlin and Jetpack Compose. Its core contributions are:
 
-1. **Exact Moist-Air Acoustic Phase Interferometry:** A coherent Hann-windowed I/Q lock-in demodulator with wrapped double-precision phase accumulators (immune to long-run precision loss over $10^7+$ samples) coupled to Cramer's 16-term equation [\[1\]](#ref-1).
+1. **Exact Moist-Air Acoustic Phase Interferometry:** Dual-mic FMCW processing with mono Hann-windowed I/Q CW fallback and wrapped double-precision phase accumulators (immune to long-run precision loss over $10^7+$ samples) coupled to Cramer's 16-term equation [\[1\]](#ref-1) with NaN out-of-range inversion guards.
 
 2. **Joseph-Form ZOH Thermal-RC Kalman Anchor:** A two-state Kalman filter with OEM-agnostic battery current normalization ($`\mu\text{A}/\text{mA}`$), continuous plug/unplug self-heating power modeling, and guaranteed positive semi-definite covariance updates.
 
-3. **IMU Posture Gating & Honest Uncertainty:** A 450 ms calm-dwell motion gate, relock re-anchoring, and real-time 95% expanded uncertainty ($U_{95}$) that explicitly penalizes charging, hand-holding, and acoustic calibration drift.
+3. **IMU Posture Gating & Honest Uncertainty:** A 450 ms calm-dwell motion gate, relock re-anchoring, multipath and battery cross-checks, and real-time 95% expanded uncertainty ($U_{95}$) that explicitly penalizes charging, hand-holding, wind, assumed humidity, multipath, and sensor conflict.
 
 #### 2. Physical Principles
 
@@ -149,15 +149,17 @@ c &= a_0 + a_1 T + a_2 T^2 + (a_3 + a_4 T + a_5 T^2)x_w \\
 \end{aligned}
 ```
 
-where $`a_0 \dots a_{15}`$ are Cramer's 16 empirical coefficients (implemented verbatim in `CramerAcoustics.kt`) and $`x_w = \mathrm{RH}\cdot f(p,T)\cdot p_{\mathrm{sv}}(T)/p`$ is computed via the Davis (1992) CIPM-81/91 saturation vapor pressure and enhancement factor. At standard indoor conditions ($`T_0 = 20^\circ\text{C}`$, $`50\%`$ RH, $`p = 101{,}325\text{ Pa}`$, $`x_c = 420\text{ ppm}`$), Eq. (1) yields $`c_0 = 343.985\text{ m/s}`$ and constant-composition partial derivative $`(\partial c / \partial T)_{x_w} = 0.5858\text{ m/(s}\cdot\text{K)}`$ (compared to $`(\partial c/\partial T)_{\mathrm{RH}} = 0.625\text{ m/(s}\cdot\text{K)}`$ at constant relative humidity).
+where $`a_0 \dots a_{15}`$ are Cramer's 16 empirical coefficients (implemented verbatim in `CramerAcoustics.kt`) and $`x_w = \mathrm{RH}\cdot f(p,T)\cdot p_{\mathrm{sv}}(T)/p`$ is computed via the Davis (1992) CIPM-81/91 saturation vapor pressure and enhancement factor. When hardware hygrometer or barometer sensors are absent, standard indoor ISO atmosphere assumptions ($`50\%`$ RH, $`1013.25\text{ hPa}`$, $`420\text{ ppm CO}_2`$) are disclosed and penalized by $`\sigma_{\mathrm{RH}} = 0.25\text{ K}`$ in $`U_{95}`$. At $`T_0 = 20^\circ\text{C}`$, Eq. (1) yields $`c_0 = 343.985\text{ m/s}`$ and $`(\partial c / \partial T)_{x_w} = 0.5858\text{ m/(s}\cdot\text{K)}`$ (vs. $`(\partial c/\partial T)_{\mathrm{RH}} = 0.625\text{ m/(s}\cdot\text{K)}`$ at constant RH).
 
-##### 2.2 CW Ultrasonic Phase Interferometry
+##### 2.2 Near-Ultrasonic Phase Interferometry
 
-For a speaker-to-microphone acoustic propagation path of length $L$ (typically $0.10\text{–}0.15\text{ m}$ across a smartphone chassis), a temperature change of $\Delta T = 0.1\text{ K}$ alters time-of-flight by only $\Delta\tau \approx 69.3\text{ ns}$ — requiring $>14.4\text{ MHz}$ sampling for direct pulse ToF. Instead, MobileThermo radiates a low-amplitude ($\le -20\text{ dBFS}$) CW carrier $f_0 \in [14.0, 20.5]\text{ kHz}$ and tracks carrier phase via Hann-windowed coherent I/Q demodulation over 100 ms blocks ($N = 4{,}800$ samples at $48\text{ kHz}$) [\[3\]](#ref-3), [\[4\]](#ref-4):
+For a speaker-to-microphone acoustic propagation path of length $L$ (typically $0.10\text{–}0.15\text{ m}$ across a stereo chassis), a temperature change of $\Delta T = 0.1\text{ K}$ alters time-of-flight by only $\Delta\tau \approx 69.3\text{ ns}$ — requiring $>14.4\text{ MHz}$ sampling for direct pulse ToF. Instead, MobileThermo radiates a low-amplitude ($\le -17\text{ to }-31\text{ dBFS}$) near-ultrasonic signal in `17.0–21.0 kHz` (inaudible to most adults, though children and pets may still perceive high frequencies) and tracks carrier phase over ~85–100 ms frames at $48\text{ kHz}$ [\[3\]](#ref-3), [\[4\]](#ref-4):
 
 ```math
 \Delta\phi = 2\pi f_0 L \left(\frac{1}{c_0} - \frac{1}{c(T)}\right) \approx \underbrace{\frac{2\pi f_0 L}{c_0^2}\left(\frac{\partial c}{\partial T}\right)_{x_w}}_{S_\phi} \Delta T
 ```
+
+Because 4 kHz bandwidth (`SILENT` 17–21 kHz) cannot resolve close reflections ($c/B = 8.6\text{ cm}$), it outputs relative carrier-phase $\Delta T$ only; direct beat-frequency $T_{\mathrm{amb}}$ and atomic $d_{\mathrm{STMDD}}$ calibration are restricted strictly to multipath-gated `WIDE` (1–21 kHz, $B = 20\text{ kHz}$).
 
 **Table I — Exact Acoustic Phase Sensitivity (**$T_0 = 20^\circ\text{C}$**,** $50\%$ **RH,** $c_0 = 343.985\text{ m/s}$**):**
 
@@ -168,11 +170,9 @@ For a speaker-to-microphone acoustic propagation path of length $L$ (typically $
 | **14** | **18.0** | **0.0784** | **4.49** | **80.2** | 
 | 14 | 19.0 | 0.0827 | 4.74 | 75.9 | 
 
-Because $80.2\text{ K}$ far exceeds indoor temperature swings, phase unwrapping ambiguity is eliminated for stationary devices.
-
 ##### 2.3 Joseph-Form ZOH Thermal-RC Kalman Estimator
 
-Acoustic phase interferometry measures relative $\Delta T$ with sub-second responsiveness but cannot provide absolute $T_{\mathrm{amb}}$ and must be gated during device motion. Following Overeem et al. [\[2\]](#ref-2), Chau [\[6\]](#ref-6), and He et al. [\[7\]](#ref-7), MobileThermo models battery temperature $T_b(t)$ via a lumped first-order thermal RC network (nominal $R_{\mathrm{th}} = 4.2\text{ K/W}$, $\tau = R_{\mathrm{th}} C_{\mathrm{th}} = 900\text{ s}$):
+Acoustic phase interferometry measures relative $\Delta T$ with sub-second responsiveness but must be gated during device motion. Following Overeem et al. [\[2\]](#ref-2), Chau [\[6\]](#ref-6), and He et al. [\[7\]](#ref-7), MobileThermo models battery temperature $T_b(t)$ via a lumped first-order thermal RC network (nominal $R_{\mathrm{th}} = 4.2\text{ K/W}$, $\tau = R_{\mathrm{th}} C_{\mathrm{th}} = 900\text{ s}$):
 
 ```math
 C_{\mathrm{th}}\frac{dT_b}{dt} = -\frac{T_b - T_{\mathrm{amb}}}{R_{\mathrm{th}}} + P_{\mathrm{self}}(t)
@@ -188,21 +188,21 @@ Self-heating power $`P_{\mathrm{self}}`$ combines continuous display/SoC baselin
 
 #### 3. System Architecture & Motion Gating
 
-* **Audio Pipeline:** Probes `UNPROCESSED` → `CAMCORDER` → `VOICE_RECOGNITION` with `CHANNEL_IN_STEREO` dual-mic **FMCW chirp** capture (`SILENT` `14.0–20.5 kHz` default; opt-in `WIDE` `1.0–21.0 kHz` phase-whitened soft white noise) featuring analytic-envelope FFT chirp alignment, regularized reciprocal equalization, impulsive sub-window clamping, a zero-phase-bias Hann DC notch suppressing `0 Hz` chassis leakage, bidirectional midpoint Zoom-DFT with local-maximum polarity voting, multi-frame spectral averaging, noise- and prior-guarded brother-peak MAP multipath selection (`WIDE`), isolated air-borne peak phase tracking, direct Cramer (1993) absolute $T_{\text{amb}}$ via per-band trimmed-mean 1-point $d_{\text{STMDD}}$ calibration, and automatic single-mic CW fallback on mono/duplicated-mono HALs. Supports 48/44.1 kHz fallback, routes `LEFT_ONLY` stereo output on dual-speaker devices, scales digital TX amplitude inversely with `STREAM_MUSIC` volume, detects incoherent low-frequency wind buffeting, tracks unplugged `BATT` `SETTLE` → `LOCKED` equilibrium via sliding $|dT_b/dt|$, manages `AudioFocus`, detects muted media volume, and auto-mutes via `AudioDeviceCallback` whenever wired, USB, Bluetooth, or hearing-aid outputs connect. Audio TX/RX and IMU listeners hard-stop in `onStop()` (when not rotating) for Android 14/15 background-microphone compliance.
+* **Audio Pipeline:** Probes `UNPROCESSED` → `CAMCORDER` → `VOICE_RECOGNITION` with `CHANNEL_IN_STEREO` dual-mic **FMCW chirp** capture (`SILENT` `17.0–21.0 kHz` default, relative $\Delta T$ only; opt-in `WIDE` `1.0–21.0 kHz`) using analytic-envelope FFT chirp sync, regularized reciprocal EQ, impulsive sub-window clamping, Hann DC notch, bidirectional midpoint Zoom-DFT with `SILENT` low-frequency polarity-voting floor, brother-peak MAP selection (`WIDE`), joint split-half ($\pm 18\text{ Hz}$) and Hann-mainlobe residual multipath gating (`WIDE`), NaN out-of-range Cramer inversion, atomic 12 s `WIDE` $d_{\text{STMDD}}$ calibration (rollback on cancel/mono/error; `SET REF` offline anchor disables `T_batt`), mono `17.0–20.5 kHz` CW fallback, and fail-closed `Status.ERROR` handling on repeated RX/TX read/write errors. Keeps screen awake in-app, auto-mutes via `AudioDeviceCallback` on external audio devices, and hard-stops TX/RX/IMU in `onStop()`.
 
-* **Motion Gating & Relock Continuity:** Computes rolling 25-sample linear acceleration variance ($`\sigma_a^2`$) and gyroscope norm ($`\|\boldsymbol{\omega}\|`$). Moving ($`\sigma_a^2 > 0.08`$ or $`\|\boldsymbol{\omega}\| > 0.28\text{ rad/s}`$) closes the acoustic gate immediately; reopening requires 450 ms of continuous calm ($`\sigma_a^2 < 0.025`$ and $`\|\boldsymbol{\omega}\| < 0.12`$). On relock, the fusion filter re-anchors with zero step discontinuity and smoothly blends measurement variance.
+* **Motion Gating & Cross-Checks:** Rolling 25-sample linear acceleration variance ($`\sigma_a^2`$) and gyroscope norm ($`\|\boldsymbol{\omega}\|`$) close the acoustic gate when moving ($`\sigma_a^2 > 0.08`$ or $`\|\boldsymbol{\omega}\| > 0.28\text{ rad/s}`$) and require 450 ms calm dwell to reopen. Fusion cross-checks acoustic $T_{\mathrm{amb}}$ against battery/HW estimates and prior innovation, capping confidence $\le 45$ on multipath or conflict.
 
 * **Honest Uncertainty:** Expanded uncertainty is computed as
 
 ```math
-U_{95} = 1.96\sqrt{P_{\mathrm{amb}} + \sigma_{\mathrm{chg}}^2 + \sigma_{\mathrm{hand}}^2 + \sigma_{\mathrm{wind}}^2 + \sigma_{\mathrm{cal}}^2}
+U_{95} = 1.96\sqrt{P_{\mathrm{amb}} + \sigma_{\mathrm{chg}}^2 + \sigma_{\mathrm{hand}}^2 + \sigma_{\mathrm{wind}}^2 + \sigma_{\mathrm{RH}}^2 + \sigma_{\mathrm{mp}}^2 + \sigma_{\mathrm{conf}}^2 + \sigma_{\mathrm{cal}}^2}
 ```
 
-where $`\sigma_{\mathrm{chg}} = 0.90\text{ K}`$ when charging, $`\sigma_{\mathrm{hand}} = 0.85\text{ K}`$ when hand-held ($`0.60\text{ K}`$ in motion), $`\sigma_{\mathrm{wind}} = 1.20\text{ K}`$ during incoherent dual-mic wind buffeting, and $`\sigma_{\mathrm{cal}} = 0.015\text{ K/min}`$ (capped at $`0.80\text{ K}`$; reduced to $`0.006\text{ K/min}`$, capped at $`0.35\text{ K}`$, in dual-mic differential mode) tracks uncalibrated acoustic drift.
+with $`\sigma_{\mathrm{chg}} = 0.90\text{ K}`$, $`\sigma_{\mathrm{hand}} = 0.85\text{ K}`$ ($`0.60\text{ K}`$ moving), $`\sigma_{\mathrm{wind}} = 1.20\text{ K}`$, $`\sigma_{\mathrm{RH}} = 0.25\text{ K}`$ (absent hygrometer), $`\sigma_{\mathrm{mp}} = 1.50\text{ K}`$ (multipath), $`\sigma_{\mathrm{conf}} = \mathrm{clip}(0.35|\Delta T_{\mathrm{conf}}|, 1.5, 6.0)\text{ K}`$, and $`\sigma_{\mathrm{cal}}`$ ($`\le 0.35\text{ K}`$ dual-mic, $`\le 0.80\text{ K}`$ mono).
 
 #### 4. Analytical Error Budget & Verification
 
-Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $`\Delta T`$ error budget ($`L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}`$). Software correctness is verified via 56 deterministic JVM & Robolectric JUnit tests: exact Cramer sound-speed/humidity, NaN-guard, and nonlinear inversion checks, pure-Kotlin Radix-2 FFT and dual-mic `SILENT`/`WIDE` phase-whitened FMCW beat-frequency, $`d_{\text{STMDD}}`$ calibration, brother-peak MAP multipath/strong-leakage rejection, subsample sync-jitter cancellation, and absolute $`T_{\text{amb}}`$ tests, Hann-windowed single-mic and dual-mic lock-in recovery (TX phase-jump cancellation, mono-duplicated HAL detection, incoherent wind discrimination, and 2-pass stepped-frequency group-delay orientation), $`\pm\pi`$ unwrapping, a $`10.08\times 10^6`$-sample wrapped-phase precision test, OEM $`\mu\text{A}/\text{mA}`$ battery current edge cases, `BatteryEquilibriumTracker` `SETTLE` → `LOCKED` checks, continuous-time 4th-order Runge-Kutta (RK4) thermal plant convergence, device catalog matching, and calibrated FMCW / Thermal-RC sensor fusion continuity.
+Because physical thermal-chamber validation is outside the scope of this software release, Table II reports a transparent, formula-derived indoor relative $`\Delta T`$ error budget ($`L = 14\text{ cm}, f_0 = 18\text{ kHz}, S_\phi = 0.0784\text{ rad/K}`$). Software correctness is verified via 57 deterministic JVM & Robolectric JUnit tests: Cramer sound-speed/humidity, NaN out-of-range inversion checks, Radix-2 FFT and dual-mic `SILENT`/`WIDE` FMCW beat-frequency, heavy-leakage polarity voting, 30% $+3\text{ cm}$ echo multipath flagging/rejection, amplitude-jump gating, wind discrimination, $`d_{\text{STMDD}}`$ calibration, mono CW lock-in and $`10.08\times 10^6`$-sample wrapped-phase precision, `AcousticReadGuardTest` RX/TX error-stop logic, OEM $`\mu\text{A}/\text{mA}`$ battery current and `SETTLE` → `LOCKED` checks, RK4 thermal-plant convergence, 122-prefix catalog auto-matching (defaulting honestly to `Generic Stereo`), fail-closed IMU/zero-sensor checks, atomic calibration rollback, and sensor-fusion conflict gating.
 
 **Table II — Analytical Indoor** $1\sigma$ **Error Budget for** $\Delta T$ **(**$L = 14\text{ cm}$**,** $f_0 = 18\text{ kHz}$**,** $S_\phi = 0.0784\text{ rad/K}$**):**
 
@@ -217,7 +217,7 @@ Because physical thermal-chamber validation is outside the scope of this softwar
 
 #### 5. Limitations & Conclusion
 
-Acoustic thermometry is fundamentally subject to three physical confounders: (1) *airflow*, where a $0.586\text{ m/s}$ parallel breeze mimics a $1\text{ K}$ temperature shift; (2) *humidity*, where a $47\%$ RH jump at $20^\circ\text{C}$ shifts $c$ by $\sim 0.59\text{ m/s}$ ($\approx 1\text{ K}$ apparent error unless compensated); and (3) *dynamic multipath* from nearby moving objects [\[8\]](#ref-8), [\[9\]](#ref-9). Thermal-RC absolute accuracy degrades during fast charging or pocket/hand contact. MobileThermo mitigates these through IMU gating, relock continuity, and honest real-time uncertainty disclosure, delivering an open, privacy-preserving experimental platform for smartphone relative-$\Delta T$ sensing (requiring per-device reference-thermometer validation for absolute calibration).
+Acoustic thermometry is fundamentally subject to three physical confounders: (1) *airflow*, where a $0.586\text{ m/s}$ parallel breeze mimics a $1\text{ K}$ temperature shift; (2) *humidity*, where a $47\%$ RH jump at $20^\circ\text{C}$ shifts $c$ by $\sim 0.59\text{ m/s}$ ($\approx 1\text{ K}$ apparent error unless compensated); and (3) *dynamic multipath* from nearby moving objects [\[8\]](#ref-8), [\[9\]](#ref-9). Thermal-RC absolute accuracy degrades during fast charging, pocket/hand contact, or strong HVAC transients. Echo tests use synthetic dual-mic waveforms rather than physical phones. MobileThermo mitigates these risks through IMU gating, multipath/conflict rejection, and honest real-time uncertainty disclosure.
 
 #### References
 
@@ -227,9 +227,9 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 
 3. <a id="ref-3"></a>W. Wang, A. X. Liu, and K. Sun, *"Device-free gesture tracking using acoustic signals,"* in Proc. ACM MobiCom, 2016, pp. 82–94. [doi:10.1145/2973750.2973764](https://doi.org/10.1145/2973750.2973764)
 
-4. <a id="ref-4"></a>S. Yun, Y.-C. Chen, H. Zheng, L. Qiu, and W. Mao, *"Strata: Fine-grained acoustic-based device-free tracking,"* in Proc. ACM MobiSys, 2017, pp. 15–28. [doi:10.1145/3117811.3117824](https://doi.org/10.1145/3117811.3117824)
+4. <a id="ref-4"></a>S. Yun, Y.-C. Chen, H. Zheng, L. Qiu, and W. Mao, *"Strata: Fine-grained acoustic-based device-free tracking,"* in Proc. ACM MobiSys, 2017, pp. 15–28. [doi:10.1145/3081333.3081356](https://doi.org/10.1145/3081333.3081356)
 
-5. <a id="ref-5"></a>J. Breda, A. S. Iyer, P. Shenoy, and D. Irwin, *"Hot or not: Leveraging mobile devices for ubiquitous temperature sensing,"* in Proc. ACM BuildSys, 2019, pp. 41–50.
+5. <a id="ref-5"></a>J. Breda, A. Trivedi, C. Wijesundara, P. Bovornkeeratiroj, D. Irwin, P. Shenoy, and J. Taneja, *"Hot or Not: Leveraging Mobile Devices for Ubiquitous Temperature Sensing,"* in Proc. ACM BuildSys, 2019, pp. 41–50. [doi:10.1145/3360322.3360856](https://doi.org/10.1145/3360322.3360856)
 
 6. <a id="ref-6"></a>N. H. Chau, *"Estimation of air temperature using smartphones in different contexts,"* J. Inf. Telecommun., vol. 3, no. 4, pp. 494–507, 2019. [doi:10.1080/24751839.2019.1634869](https://doi.org/10.1080/24751839.2019.1634869)
 
@@ -243,7 +243,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
 
 ## Verification & Audit
 
-* **JVM Physics, Catalog & Robolectric Suite:** Deterministic unit tests covering `AcousticPhysicsTest`, `ThermalRcModelTest`, `SensorFusionTest`, `DriftCalibratorTest`, `DeviceHardwareCatalogTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
+* **JVM Physics, Catalog & Robolectric Suite (57 / 57 PASSED):** Deterministic unit tests covering `AcousticPhysicsTest`, `FmcwChirpProcessorTest`, `AcousticReadGuardTest`, `ThermalRcModelTest`, `SensorFusionTest`, `DeviceHardwareCatalogTest`, `MotionGateEngineTest`, and `ZeroSensorDriftScreenshotTest`.
 
 * **Strict Android Lint:** `0` errors on both `lintDebug` and `lintVitalRelease` (`abortOnError = true`).
 
@@ -267,7 +267,7 @@ Acoustic thermometry is fundamentally subject to three physical confounders: (1)
   title     = {MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones},
   author    = {Nguy{\~{\^e}}n, Tr{\`{\^a}}n C{\^o}ng Huy},
   year      = {2026},
-  version   = {1.0.3},
+  version   = {1.0.4},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.25453521},
   url       = {https://github.com/NTCHuy/MobileThermo},

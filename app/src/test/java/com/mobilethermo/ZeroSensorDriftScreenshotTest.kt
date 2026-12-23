@@ -1,9 +1,11 @@
 package com.mobilethermo
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.BatteryManager
+import android.view.WindowManager
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import org.junit.Assert.assertEquals
@@ -74,6 +76,12 @@ class ZeroSensorDriftScreenshotTest {
         Thread.sleep(700)
         captureScreenshot("A_01_zero_sensor.png", "A zero-sensor", vm)
 
+        val flags = composeRule.activity.window.attributes.flags
+        assertTrue(
+            "Screen must always stay on while app is visible",
+            (flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        )
+
         val state = vm.uiState.value
         assertTrue("Battery RC should default to ON for zero-setup launch", state.thermalRcEnabled)
         assertTrue("Expected NaN deltaTC with zero sensors, got ${state.deltaTC}", state.deltaTC.isNaN())
@@ -123,5 +131,33 @@ class ZeroSensorDriftScreenshotTest {
         assertEquals(com.mobilethermo.physics.ChirpBand.WIDE, vm.uiState.value.chirpBand)
         vm.toggleChirpBand()
         assertEquals(com.mobilethermo.physics.ChirpBand.SILENT, vm.uiState.value.chirpBand)
+    }
+
+    @Test
+    fun scenarioC_referenceCalibrationAtomicRollbackAndAutoBattOff() {
+        val app = composeRule.activity.application
+        val vm = ViewModelProvider(composeRule.activity)[MobileThermoViewModel::class.java]
+        val prefs = app.getSharedPreferences("mobilethermo_prefs", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val profileId = vm.uiState.value.selectedProfile.id
+
+        // 1. Without RECORD_AUDIO permission, CAL d must fail explicitly, roll back T_batt, and save nothing
+        assertTrue(vm.uiState.value.thermalRcEnabled)
+        vm.applyReferenceTemperature(22.5)
+        val failed = vm.uiState.value
+        assertTrue("Expected calibrationFailed=true when mic permission absent", failed.calibrationFailed)
+        assertTrue("Expected non-blank error message", !failed.calibrationMessage.isNullOrBlank())
+        assertTrue("Expected thermalRcEnabled rolled back to true", failed.thermalRcEnabled)
+        assertFalse("Failed CAL d must not persist ref_temp_c", prefs.contains("ref_temp_c_$profileId"))
+        assertFalse("Failed CAL d must not persist rc_bias_c", prefs.contains("rc_bias_c_$profileId"))
+
+        // 2. SET REF anchor must succeed offline, turn T_batt OFF automatically, and anchor T_amb
+        vm.applyReferenceAnchorOnly(22.5)
+        val anchored = vm.uiState.value
+        assertFalse("SET REF must auto-disable T_batt", anchored.thermalRcEnabled)
+        assertFalse(anchored.calibrationFailed)
+        assertEquals(22.5, anchored.referenceTempC, 1e-4)
+        assertEquals(22.5, anchored.ambientTempC, 0.1)
+        assertTrue("SET REF should persist ref_temp_c", prefs.contains("ref_temp_c_$profileId"))
     }
 }

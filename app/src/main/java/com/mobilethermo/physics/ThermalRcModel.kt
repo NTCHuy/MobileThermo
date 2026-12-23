@@ -337,7 +337,9 @@ class SensorFusionFilter {
         val confidence0to100: Int,
         val acousticActive: Boolean,
         val hardwareThermistorActive: Boolean,
-        val thermalRcActive: Boolean
+        val thermalRcActive: Boolean,
+        val sensorConflict: Boolean = false,
+        val multipathDetected: Boolean = false
     )
 
     private var initialized = false
@@ -382,24 +384,6 @@ class SensorFusionFilter {
         acousticOnlyVarC2 = 0.04
     }
 
-    /**
-     * Seed absolute ambient estimate from an automatic stationary Thermal-RC calibration soak.
-     * Preserves honest RC posterior variance so pure acoustic tracking can carry T_amb forward
-     * with realistic U_95 even when continuous live battery fusion is switched OFF.
-     */
-    fun seedFromAutoThermalRc(seedTempC: Double, seedVarianceC2: Double) {
-        if (!seedTempC.isFinite()) return
-        val clamped = seedTempC.coerceIn(-20.0, 60.0)
-        val safeVar = if (seedVarianceC2.isFinite()) seedVarianceC2.coerceIn(0.49, 16.0) else 2.25
-        fusedAmbC = clamped
-        baselineAmbC = clamped
-        pAmb = safeVar
-        initialized = true
-        wasAcousticActive = false
-        acousticOnlyDeltaC = 0.0
-        acousticOnlyVarC2 = 0.04
-    }
-
     fun update(
         dtSec: Double,
         rcAmbientC: Double,
@@ -415,7 +399,10 @@ class SensorFusionFilter {
         windDetected: Boolean = false,
         referenceAnchored: Boolean = false,
         acousticAbsoluteC: Double = Double.NaN,
-        acousticAbsVarianceC2: Double = 0.36
+        acousticAbsVarianceC2: Double = 0.64,
+        multipathDetected: Boolean = false,
+        hasHwHumidity: Boolean = false,
+        batteryCrossCheckAmbC: Double = Double.NaN
     ): FusionOutput {
         val dt = if (dtSec.isFinite()) dtSec.coerceIn(0.05, 60.0) else 0.5
         val rcValid = rcAmbientC.isFinite()
@@ -426,7 +413,55 @@ class SensorFusionFilter {
             acousticDeltaStepC.isFinite() &&
             acousticSnrDb.isFinite() &&
             acousticSnrDb >= minAcousticSnr
-        val acAbsValid = acousticUsable && acousticAbsoluteC.isFinite() && acousticAbsoluteC in -25.0..60.0
+        val acAbsRailed = acousticUsable &&
+            acousticAbsoluteC.isFinite() &&
+            (acousticAbsoluteC <= -19.5 || acousticAbsoluteC >= 55.0)
+        val acAbsCandidate = acousticUsable &&
+            !multipathDetected &&
+            acousticAbsoluteC.isFinite() &&
+            acousticAbsoluteC > -19.5 &&
+            acousticAbsoluteC < 55.0
+
+        val baseAcVar = if (acousticAbsVarianceC2.isFinite()) acousticAbsVarianceC2.coerceIn(0.25, 6.0) else 0.64
+        val rRcSafe = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.56, 16.0) else 4.0
+
+        val crossCheckRef = when {
+            hwValid -> hwAmbientC!!
+            rcValid -> rcAmbientC
+            batteryCrossCheckAmbC.isFinite() -> batteryCrossCheckAmbC
+            else -> Double.NaN
+        }
+        val crossCheckTol = when {
+            hwValid -> 2.5
+            rcValid -> maxOf(4.5, 2.5 * sqrt(rRcSafe + baseAcVar))
+            else -> 6.0
+        }
+
+        var sensorConflict = false
+        var conflictDeltaC = 0.0
+        var acAbsValid = acAbsCandidate
+        if (acAbsRailed) {
+            sensorConflict = true
+            conflictDeltaC = maxOf(conflictDeltaC, 8.0)
+            acAbsValid = false
+        }
+        if (acAbsValid && crossCheckRef.isFinite()) {
+            val diff = abs(acousticAbsoluteC - crossCheckRef)
+            if (diff > crossCheckTol) {
+                sensorConflict = true
+                conflictDeltaC = maxOf(conflictDeltaC, diff)
+                acAbsValid = false
+            }
+        }
+        if (acAbsValid && initialized && fusedAmbC.isFinite()) {
+            val priorTol = maxOf(4.5, 3.0 * sqrt(pAmb + baseAcVar))
+            val diff = abs(acousticAbsoluteC - fusedAmbC)
+            if (diff > priorTol) {
+                sensorConflict = true
+                conflictDeltaC = maxOf(conflictDeltaC, diff)
+                acAbsValid = false
+            }
+        }
 
         if (!initialized) {
             val seed = when {
@@ -438,12 +473,10 @@ class SensorFusionFilter {
             if (seed.isFinite()) {
                 fusedAmbC = seed
                 baselineAmbC = seed
-                val safeRcVar = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.25, 9.0) else 4.0
-                val safeAcAbsVar = if (acousticAbsVarianceC2.isFinite()) acousticAbsVarianceC2.coerceIn(0.16, 4.0) else 0.36
                 pAmb = when {
                     hwValid -> 0.25
-                    acAbsValid -> safeAcAbsVar
-                    else -> safeRcVar
+                    acAbsValid -> baseAcVar
+                    else -> rRcSafe.coerceIn(0.25, 9.0)
                 }
                 initialized = true
             }
@@ -452,7 +485,7 @@ class SensorFusionFilter {
         if (!initialized) {
             // Pure Acoustic Relative-DeltaT mode (e.g., when Battery Thermal-RC is switched OFF)
             if (acousticUsable) {
-                val safeStep = if (!wasAcousticActive) 0.0 else acousticDeltaStepC.coerceIn(-3.0, 3.0)
+                val safeStep = if (!wasAcousticActive) 0.0 else acousticDeltaStepC.coerceIn(-1.6, 1.6)
                 acousticOnlyDeltaC += safeStep
                 val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
                 val acousticNoiseVar = (0.04 / snrLin).coerceAtLeast(1e-4)
@@ -465,8 +498,21 @@ class SensorFusionFilter {
                 } else {
                     (0.015 * safeMin).coerceAtMost(0.80)
                 }
-                val u95 = (1.96 * sqrt(acousticOnlyVarC2 + sigmaCal * sigmaCal)).coerceIn(0.15, 12.0)
-                val conf = (100.0 - u95 * 14.0 + 12.0).toInt().coerceIn(5, 98)
+                val sigmaHumidity = if (!hasHwHumidity) 0.25 else 0.0
+                val sigmaMultipath = if (multipathDetected) 1.50 else 0.0
+                val sigmaConflict = if (sensorConflict) (0.35 * conflictDeltaC).coerceIn(1.5, 6.0) else 0.0
+                val u95 = (1.96 * sqrt(
+                    acousticOnlyVarC2 +
+                        sigmaCal * sigmaCal +
+                        sigmaHumidity * sigmaHumidity +
+                        sigmaMultipath * sigmaMultipath +
+                        sigmaConflict * sigmaConflict
+                )).coerceIn(0.15, 12.0)
+                var conf = (100.0 - u95 * 14.0 + 12.0).toInt()
+                if (multipathDetected) conf -= 25
+                if (sensorConflict) conf -= 30
+                val maxConf = if (sensorConflict || multipathDetected) 45 else 98
+                conf = conf.coerceIn(5, maxConf)
                 return FusionOutput(
                     deltaTC = acousticOnlyDeltaC,
                     ambientEstimateC = Double.NaN,
@@ -474,7 +520,9 @@ class SensorFusionFilter {
                     confidence0to100 = conf,
                     acousticActive = true,
                     hardwareThermistorActive = false,
-                    thermalRcActive = false
+                    thermalRcActive = false,
+                    sensorConflict = sensorConflict,
+                    multipathDetected = multipathDetected
                 )
             }
             wasAcousticActive = false
@@ -486,11 +534,13 @@ class SensorFusionFilter {
                 confidence0to100 = 0,
                 acousticActive = false,
                 hardwareThermistorActive = false,
-                thermalRcActive = false
+                thermalRcActive = false,
+                sensorConflict = sensorConflict,
+                multipathDetected = multipathDetected
             )
         }
 
-        // Smooth blend factor [0, 1] avoids 20x single-tick jump on acoustic unlock/relock
+        // Smooth blend factor [0, 1] avoids single-tick jumps on acoustic unlock/relock
         val targetBlend = if (acousticUsable) 1.0 else 0.0
         acousticBlend += 0.30 * (targetBlend - acousticBlend)
 
@@ -500,7 +550,7 @@ class SensorFusionFilter {
                 // First valid frame after unlock: re-anchor cleanly with zero step jump
                 0.0
             } else {
-                acousticDeltaStepC.coerceIn(-3.0, 3.0)
+                acousticDeltaStepC.coerceIn(-1.6, 1.6)
             }
             fusedAmbC += safeStep
             val snrLin = Math.pow(10.0, (acousticSnrDb.coerceIn(minAcousticSnr, 45.0)) / 10.0)
@@ -512,26 +562,29 @@ class SensorFusionFilter {
         }
         wasAcousticActive = acousticUsable
 
-        // 2. Direct calibrated FMCW absolute acoustic T_amb update (high authority when stationary)
+        // 2. Direct calibrated FMCW absolute acoustic T_amb update (gated against multipath, rails, RC & prior)
         if (acAbsValid) {
-            val baseAcVar = if (acousticAbsVarianceC2.isFinite()) acousticAbsVarianceC2.coerceIn(0.16, 4.0) else 0.36
             val rAcAbs = baseAcVar * (2.5 / dt).coerceAtLeast(1.0)
             val k = pAmb / (pAmb + rAcAbs)
             fusedAmbC += k * (acousticAbsoluteC - fusedAmbC)
-            val absFloor = baseAcVar.coerceIn(0.16, 0.49)
+            val absFloor = baseAcVar.coerceIn(0.25, 0.64)
             pAmb = ((1.0 - k) * pAmb).coerceAtLeast(absFloor)
         }
 
         // 3. Slow Thermal-RC measurement update (scaled by 10 s correlation time to prevent 2 Hz covariance collapse)
         if (rcValid) {
-            val rRc = if (rcVarianceC2.isFinite()) rcVarianceC2.coerceIn(0.56, 16.0) else 4.0
             val corrScale = (10.0 / dt).coerceAtLeast(1.0)
-            val acousticTrustScale = if (acAbsValid) 40.0 else (1.0 + 19.0 * acousticBlend)
-            val effectiveR = rRc * corrScale * acousticTrustScale
+            val rcDivergence = if (fusedAmbC.isFinite()) abs(fusedAmbC - rcAmbientC) else 0.0
+            val acousticTrustScale = when {
+                acAbsValid -> 12.0
+                rcDivergence > 4.0 -> 2.0
+                else -> 1.0 + 5.0 * acousticBlend
+            }
+            val effectiveR = rRcSafe * corrScale * acousticTrustScale
             val k = pAmb / (pAmb + effectiveR)
             fusedAmbC += k * (rcAmbientC - fusedAmbC)
             val rcFloor = when {
-                acAbsValid -> 0.16
+                acAbsValid -> 0.25
                 referenceAnchored -> 0.25
                 else -> 0.49
             }
@@ -554,6 +607,9 @@ class SensorFusionFilter {
             DeviceMotionRegime.IN_MOTION -> 0.60
         }
         val sigmaWind = if (windDetected) 1.20 else 0.0
+        val sigmaHumidity = if (acousticUsable && !hasHwHumidity) 0.25 else 0.0
+        val sigmaMultipath = if (multipathDetected) 1.50 else 0.0
+        val sigmaConflict = if (sensorConflict) (0.35 * conflictDeltaC).coerceIn(1.5, 6.0) else 0.0
         val sigmaCal = if (acousticUsable && !acAbsValid) {
             val safeMin = if (minutesSinceCal.isFinite()) minutesSinceCal.coerceAtLeast(0.0) else 0.0
             if (isDualMicDifferential) {
@@ -569,19 +625,25 @@ class SensorFusionFilter {
                 sigmaChg * sigmaChg +
                 sigmaHand * sigmaHand +
                 sigmaWind * sigmaWind +
+                sigmaHumidity * sigmaHumidity +
+                sigmaMultipath * sigmaMultipath +
+                sigmaConflict * sigmaConflict +
                 sigmaCal * sigmaCal
         )
         val u95 = (1.96 * u1Sigma).coerceIn(0.15, 12.0)
 
         // Calibrated 0..100 confidence score mapped from uncertainty and active channels
         var conf = (100.0 - u95 * 14.0).toInt()
-        if (acousticUsable) conf += if (acAbsValid) 20 else if (isDualMicDifferential) 16 else 12
+        if (acousticUsable) conf += if (acAbsValid) 16 else if (isDualMicDifferential) 14 else 10
         if (hwValid) conf += 10
         if (referenceAnchored) conf += 6
         if (isCharging && !acAbsValid) conf -= 18
         if (motionRegime != DeviceMotionRegime.STATIONARY_FLAT) conf -= 15
         if (windDetected) conf -= 20
-        conf = conf.coerceIn(5, 98)
+        if (multipathDetected) conf -= 25
+        if (sensorConflict) conf -= 30
+        val maxConf = if (sensorConflict || multipathDetected) 45 else 98
+        conf = conf.coerceIn(5, maxConf)
 
         val deltaT = if (fusedAmbC.isFinite() && baselineAmbC.isFinite()) {
             fusedAmbC - baselineAmbC
@@ -596,7 +658,9 @@ class SensorFusionFilter {
             confidence0to100 = conf,
             acousticActive = acousticUsable,
             hardwareThermistorActive = hwValid,
-            thermalRcActive = rcValid
+            thermalRcActive = rcValid,
+            sensorConflict = sensorConflict,
+            multipathDetected = multipathDetected
         )
     }
 }

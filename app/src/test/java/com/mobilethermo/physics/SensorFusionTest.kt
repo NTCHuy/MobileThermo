@@ -249,56 +249,143 @@ class SensorFusionTest {
     }
 
     @Test
-    fun fusion_autoThermalRcSeedCarriesAmbientForwardWithPureAcoustics() {
-        val filter = SensorFusionFilter()
-        filter.seedFromAutoThermalRc(seedTempC = 23.2, seedVarianceC2 = 1.44)
-
-        // First acoustic frame re-anchors cleanly at 23.2 C with BATT OFF (rcAmbientC = NaN)
-        val f0 = filter.update(
-            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
-            acousticDeltaStepC = +0.5, acousticSnrDb = 30.0, acousticGateOpen = true,
-            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
-            minutesSinceCal = 0.0, isDualMicDifferential = true
-        )
-        assertTrue(f0.acousticActive)
-        assertFalse(f0.thermalRcActive)
-        assertEquals(23.2, f0.ambientEstimateC, 1e-4)
-        assertEquals(0.0, f0.deltaTC, 1e-4)
-
-        // Subsequent acoustic +0.6 C rise carries T_amb to 23.8 C with honest RC seed uncertainty
-        val f1 = filter.update(
-            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
-            acousticDeltaStepC = +0.6, acousticSnrDb = 30.0, acousticGateOpen = true,
-            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
-            minutesSinceCal = 0.1, isDualMicDifferential = true
-        )
-        assertEquals(23.8, f1.ambientEstimateC, 1e-3)
-        assertEquals(0.6, f1.deltaTC, 1e-3)
-        assertTrue("Expected honest auto-seed U_95 >= 2.0 C, got ${f1.uncertainty95C}", f1.uncertainty95C >= 2.0)
-    }
-
-    @Test
     fun fusion_calibratedFmcwAbsoluteTempAnchorsAmbientEvenWhileChargingOrBattOff() {
-        val filter = SensorFusionFilter()
+        val filterNoRh = SensorFusionFilter()
+        val filterWithRh = SensorFusionFilter()
         // BATT OFF (rcAmbientC = NaN) + charging = true, calibrated WIDE FMCW outputs 21.4 C
-        var out = filter.update(
+        var outNoRh = filterNoRh.update(
             dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
             acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
             hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
             minutesSinceCal = 5.0, isDualMicDifferential = true,
             acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36
         )
+        var outWithRh = filterWithRh.update(
+            dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 5.0, isDualMicDifferential = true,
+            acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36, hasHwHumidity = true
+        )
         repeat(6) {
-            out = filter.update(
+            outNoRh = filterNoRh.update(
                 dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
                 acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
                 hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
                 minutesSinceCal = 5.5, isDualMicDifferential = true,
                 acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36
             )
+            outWithRh = filterWithRh.update(
+                dtSec = 0.5, rcAmbientC = Double.NaN, rcVarianceC2 = Double.NaN,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 24.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = true, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 5.5, isDualMicDifferential = true,
+                acousticAbsoluteC = 21.4, acousticAbsVarianceC2 = 0.36, hasHwHumidity = true
+            )
         }
-        assertTrue(out.acousticActive)
-        assertEquals(21.4, out.ambientEstimateC, 0.15)
-        assertTrue("Calibrated FMCW should maintain tight U_95 <= 1.25 C even while charging, got ${out.uncertainty95C}", out.uncertainty95C <= 1.25)
+        assertTrue(outNoRh.acousticActive)
+        assertEquals(21.4, outNoRh.ambientEstimateC, 0.15)
+        assertTrue("Calibrated FMCW should maintain tight U_95 <= 1.35 C even without hw humidity, got ${outNoRh.uncertainty95C}", outNoRh.uncertainty95C <= 1.35)
+        assertTrue("Hardware humidity should strictly lower U_95 (${outWithRh.uncertainty95C} < ${outNoRh.uncertainty95C})", outWithRh.uncertainty95C < outNoRh.uncertainty95C)
+    }
+
+    @Test
+    fun fusion_rejects60CRailAndConflictingEchoAgainstBatteryEstimate() {
+        for (badAcTemp in doubleArrayOf(60.0, 55.0, 14.0)) {
+            val filter = SensorFusionFilter()
+            repeat(4) {
+                filter.update(
+                    dtSec = 0.5, rcAmbientC = 20.5, rcVarianceC2 = 1.0,
+                    acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                    hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                    minutesSinceCal = 0.5, isDualMicDifferential = true
+                )
+            }
+            var out = filter.update(
+                dtSec = 0.5, rcAmbientC = 20.5, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 1.0, isDualMicDifferential = true,
+                acousticAbsoluteC = badAcTemp, acousticAbsVarianceC2 = 0.64
+            )
+            repeat(19) {
+                out = filter.update(
+                    dtSec = 0.5, rcAmbientC = 20.5, rcVarianceC2 = 1.0,
+                    acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                    hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                    minutesSinceCal = 1.2, isDualMicDifferential = true,
+                    acousticAbsoluteC = badAcTemp, acousticAbsVarianceC2 = 0.64
+                )
+            }
+            assertTrue("Conflict must be flagged for bad acoustic reading $badAcTemp C", out.sensorConflict)
+            assertTrue(
+                "T_amb must stay near 20.5 C instead of following $badAcTemp C, got ${out.ambientEstimateC}",
+                abs(out.ambientEstimateC - 20.5) < 1.5
+            )
+            assertTrue("Confidence must drop <= 45 on conflict, got ${out.confidence0to100}", out.confidence0to100 <= 45)
+            assertTrue("U_95 must inflate > 2.5 C on conflict, got ${out.uncertainty95C}", out.uncertainty95C > 2.5)
+        }
+    }
+
+    @Test
+    fun fusion_rejectsMultipathFlaggedAbsoluteTempAndInflatesUncertainty() {
+        val filter = SensorFusionFilter()
+        repeat(4) {
+            filter.update(
+                dtSec = 0.5, rcAmbientC = 20.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 0.5, isDualMicDifferential = true
+            )
+        }
+        var out = filter.update(
+            dtSec = 0.5, rcAmbientC = 20.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 1.0, isDualMicDifferential = true,
+            acousticAbsoluteC = 14.0, acousticAbsVarianceC2 = 0.64, multipathDetected = true
+        )
+        repeat(10) {
+            out = filter.update(
+                dtSec = 0.5, rcAmbientC = 20.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 1.2, isDualMicDifferential = true,
+                acousticAbsoluteC = 14.0, acousticAbsVarianceC2 = 0.64, multipathDetected = true
+            )
+        }
+        assertTrue(out.multipathDetected)
+        assertEquals("Multipath-flagged 14 C must not drag T_amb from 20 C", 20.0, out.ambientEstimateC, 0.5)
+        assertTrue("Multipath must inflate U_95 > 2.5 C, got ${out.uncertainty95C}", out.uncertainty95C > 2.5)
+        assertTrue("Multipath must cap confidence <= 45, got ${out.confidence0to100}", out.confidence0to100 <= 45)
+    }
+
+    @Test
+    fun fusion_uncalibratedAcousticDriftStaysAnchoredNearBatteryRc() {
+        val filter = SensorFusionFilter()
+        repeat(4) {
+            filter.update(
+                dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 0.1, isDualMicDifferential = true
+            )
+        }
+        var out = filter.update(
+            dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+            acousticDeltaStepC = 0.25, acousticSnrDb = 30.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 0.2, isDualMicDifferential = true
+        )
+        repeat(39) {
+            out = filter.update(
+                dtSec = 0.5, rcAmbientC = 22.0, rcVarianceC2 = 1.0,
+                acousticDeltaStepC = 0.25, acousticSnrDb = 30.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 0.5, isDualMicDifferential = true
+            )
+        }
+        // Raw unanchored sum would be 22.0 + 40 * 0.25 = 32.0 C; soft RC pullback must limit runaway
+        assertTrue("Expected soft RC pullback below 30.0 C, got ${out.ambientEstimateC}", out.ambientEstimateC < 30.0)
     }
 }
