@@ -46,4 +46,26 @@ class AcousticLifecycleTest {
         engine.stopAsync()
         assertEquals(AcousticInterferometerEngine.Status.IDLE, engine.reading.value.status)
     }
+
+    @Test
+    fun monoBandSwitch_resweepsWhenEnteringOrLeavingSilent() {
+        assertTrue(
+            AcousticInterferometerEngine.shouldResweepMonoOnBandSwitch(
+                com.mobilethermo.physics.ChirpBand.HIGH,
+                com.mobilethermo.physics.ChirpBand.SILENT
+            )
+        )
+        assertTrue(
+            AcousticInterferometerEngine.shouldResweepMonoOnBandSwitch(
+                com.mobilethermo.physics.ChirpBand.SILENT,
+                com.mobilethermo.physics.ChirpBand.WIDE
+            )
+        )
+        assertFalse(
+            AcousticInterferometerEngine.shouldResweepMonoOnBandSwitch(
+                com.mobilethermo.physics.ChirpBand.HIGH,
+                com.mobilethermo.physics.ChirpBand.WIDE
+            )
+        )
+    }
 }

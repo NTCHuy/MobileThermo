@@ -215,7 +215,7 @@ class CrossSpectrumDelayTracker(
             if (settledFrames >= SETTLED_FRAMES) {
                 endHold()
             } else {
-                if (!returnToEarlierReference()) trackSceneChange(nominalPathM, speedMps)
+                if (settledFrames == 0 && !returnToEarlierReference()) trackSceneChange(nominalPathM, speedMps)
                 return estimate(snrDb, tracking = true)
             }
         }
@@ -459,8 +459,11 @@ class CrossSpectrumDelayTracker(
         val lagStep = 1.0 / (n * binHz)
         val sign = if (directLagSec < 0.0) -1 else 1
         val direct = abs(directLagSec)
-        val from = ((direct - GATE_HALF_WIDTH_CELLS / bandwidthHz) / lagStep).toInt()
-        val to = ((direct + EARLY_ECHO_SEC) / lagStep).toInt().coerceAtMost(n / 2 - 1)
+        val rawFrom = ((direct - GATE_HALF_WIDTH_CELLS / bandwidthHz) / lagStep).toInt()
+        // Never include lag 0 (or negative lags): constant structure-borne chassis leakage dilutes echo changes
+        val minLagBin = if (direct > 2.0 * lagStep) 2 else 1
+        val from = max(minLagBin, rawFrom)
+        val to = ((direct + EARLY_ECHO_SEC) / lagStep).toInt().coerceIn(from, n / 2 - 1)
         var crossRe = 0.0
         var crossIm = 0.0
         var refPow = 0.0

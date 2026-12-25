@@ -150,6 +150,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
     /** Reset Kalman/equilibrium state and stale hardware sensor readings after long background idle. */
     fun resetEstimator() {
         synchronized(stateLock) {
+            batterySnapshot = BatterySnapshot()
             estimator.reset()
             pendingAmbientStepC = 0.0
             ambientTracked = false
@@ -198,17 +199,7 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
 
     /** Called periodically from Dispatchers.Default loop to propagate the Thermal-RC Kalman filter. */
     fun refresh(motionRegime: DeviceMotionRegime = DeviceMotionRegime.STATIONARY_FLAT): ThermalReading {
-        var snap = batterySnapshot
         val nowMs = SystemClock.elapsedRealtime()
-
-        val chargeState = when {
-            snap.plugged != 0 && snap.status == BatteryManager.BATTERY_STATUS_FULL -> BatteryChargeState.FULL
-            snap.plugged != 0 || snap.status == BatteryManager.BATTERY_STATUS_CHARGING -> BatteryChargeState.CHARGING
-            snap.status == BatteryManager.BATTERY_STATUS_DISCHARGING -> BatteryChargeState.DISCHARGING
-            else -> BatteryChargeState.UNKNOWN
-        }
-        val isUnplugged = (snap.plugged == 0)
-        val isCharging = chargeState == BatteryChargeState.CHARGING
 
         val rawCurrent = runCatching {
             batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW).toLong()
@@ -249,13 +240,20 @@ class ThermalRcEngine(private val context: Context) : SensorEventListener {
         val adpfSoCSelfHeat = (cachedHeadroomNorm.isFinite() && cachedHeadroomNorm >= 1.0) ||
             thermalStatus >= 1
 
-        val voltageV = (snap.voltageMv / 1000.0).coerceIn(3.0, 5.0)
         val screenFrac = readScreenBrightnessFraction()
         val baselineW = 0.25 + 0.80 * screenFrac
 
         return synchronized(stateLock) {
-            // A restart may have replaced the temperature since the snapshot was taken
-            snap = snap.copy(tempC = batterySnapshot.tempC, updateSeq = batterySnapshot.updateSeq)
+            val snap = batterySnapshot
+            val chargeState = when {
+                snap.plugged != 0 && snap.status == BatteryManager.BATTERY_STATUS_FULL -> BatteryChargeState.FULL
+                snap.plugged != 0 || snap.status == BatteryManager.BATTERY_STATUS_CHARGING -> BatteryChargeState.CHARGING
+                snap.status == BatteryManager.BATTERY_STATUS_DISCHARGING -> BatteryChargeState.DISCHARGING
+                else -> BatteryChargeState.UNKNOWN
+            }
+            val isUnplugged = (snap.plugged == 0)
+            val isCharging = chargeState == BatteryChargeState.CHARGING
+            val voltageV = (snap.voltageMv / 1000.0).coerceIn(3.0, 5.0)
             val dtSec = if (lastSampleElapsedMs == 0L) {
                 1.0
             } else {

@@ -116,6 +116,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     private val catalogRepo = PhoneCatalogRepository(application)
     private val fusionFilter = SensorFusionFilter()
     private val fusionLock = Any()
+    private val exportLock = Any()
 
     private val prefs by lazy {
         getApplication<Application>().getSharedPreferences("mobilethermo_prefs", Context.MODE_PRIVATE)
@@ -164,6 +165,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
     private var refCalBand: ChirpBand = ChirpBand.WIDE
     private var refCalSawActive = false
     private var refCalSnapshot: CalibrationSnapshot? = null
+    private var refCalLastFingerprint: FmcwChirpProcessor.EchoFingerprint? = null
     private val refCalBeats = ArrayList<Double>(32)
 
     private fun calPathPrefKey(profileId: String, band: ChirpBand): String =
@@ -253,6 +255,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         refCalTargetTempC = Double.NaN
         refCalTargetBiasC = 0.0
         refCalSawActive = false
+        refCalLastFingerprint = null
         refCalBeats.clear()
         refCalSnapshot = null
 
@@ -594,7 +597,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                     }
                     thermalEngine.reportAcousticAmbientStep(
                         stepC = if (driftFreeAcoustic) rawAcousticStepC else Double.NaN,
-                        tracking = driftFreeAcoustic && rawAcousticStepC.isFinite()
+                        tracking = driftFreeAcoustic && rawAcousticStepC.isFinite() && !acoustic.sceneDisturbed
                     )
 
                     val minutesSinceCal = (nowMs - lastCalibrationElapsedMs) / 60_000.0
@@ -639,8 +642,13 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                         ) {
                             refCalSawActive = true
                         }
-                        // Start the 12-second collection clock once audio locks (or fails to start within 10 s)
-                        if (!refCalClockStarted && acoustic.isLocked && acStatus == AcousticInterferometerEngine.Status.LOCKED) {
+                        // Start the 12-second collection clock once fresh WIDE audio locks (or fail within 10 s)
+                        if (!refCalClockStarted &&
+                            zeroReady &&
+                            acoustic.chirpBand == ChirpBand.WIDE &&
+                            acoustic.isLocked &&
+                            acStatus == AcousticInterferometerEngine.Status.LOCKED
+                        ) {
                             refCalClockStarted = true
                             refCalStartMs = nowMs
                         }
@@ -673,6 +681,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                             else -> {
                                 val isStillFlat = motion.regime == DeviceMotionRegime.STATIONARY_FLAT
                                 if (isStillFlat &&
+                                    zeroReady &&
                                     acoustic.captureMode == AcousticInterferometerEngine.CaptureMode.DUAL_MIC &&
                                     acoustic.chirpBand == ChirpBand.WIDE &&
                                     acoustic.isLocked &&
@@ -682,6 +691,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                                     acoustic.beatFreqHz > 1.0
                                 ) {
                                     refCalBeats.add(acoustic.beatFreqHz)
+                                    acousticEngine.currentEchoFingerprint()?.let { refCalLastFingerprint = it }
                                 }
                                 if (elapsedSec >= REF_CAL_DURATION_SEC.toDouble()) {
                                     val targetRefC = refCalTargetTempC
@@ -714,10 +724,12 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                                                 rollbackCalibrationLocked("INVALID DISTANCE · RETRY")
                                         } else {
                                             // Atomic commit to prefs and active state only after full success
+                                            val fingerprint = acousticEngine.currentEchoFingerprint() ?: refCalLastFingerprint
                                             refCalRunning = false
                                             activeCalAttemptId = 0L
                                             refCalSawActive = false
                                             refCalSnapshot = null
+                                            refCalLastFingerprint = null
                                             refCalBeats.clear()
                                             calibrationMutatedByUser = true
                                             calibrationFailed = false
@@ -733,7 +745,6 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
                                             } else {
                                                 thermalEngine.clearAmbientBiasOffset()
                                             }
-                                            val fingerprint = acousticEngine.currentEchoFingerprint()
                                             acousticEngine.updateCalibratedPathLength(dCal, fingerprint)
                                             val profileId = selectedProfile.id
                                             prefs.edit()
@@ -919,6 +930,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         }
         if (shouldStopAcoustic) acousticEngine.stopAsync()
 
+        val prevProfile = selectedProfile
         selectedProfile = profile
         profileMatchedOrSelected = true
         profileSelectedByUserInSession = true
@@ -928,6 +940,11 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             .putBoolean("device_profile_user_selected", true)
             .apply()
         acousticEngine.updateSpeakerGeometry(profile.acousticPathLengthM, profile.hasDualSpeakers)
+        if (profile.hasDualSpeakers != prevProfile.hasDualSpeakers ||
+            kotlin.math.abs(profile.acousticPathLengthM - prevProfile.acousticPathLengthM) > 0.015
+        ) {
+            acousticEngine.requestFmcwReset()
+        }
         thermalEngine.updateThermalProfile(profile.thermalRthKPerW, profile.thermalTauSec)
         val savedCal = readProfileCalibration(profile.id, activeChirpBand)
         applySavedProfileCalibration(savedCal)
@@ -1200,6 +1217,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             refCalClockStarted = false
             refCalBand = ChirpBand.WIDE
             refCalSawActive = false
+            refCalLastFingerprint = null
             refCalBeats.clear()
             attemptId
         }
@@ -1312,6 +1330,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             activeCalAttemptId = 0L
             refCalSawActive = false
             refCalSnapshot = null
+            refCalLastFingerprint = null
             refCalBeats.clear()
             calibrationFailed = false
             calibrationMessage = null
@@ -1446,8 +1465,9 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
             acousticEngine.startRecording()
         }
         val ready = hasFinishedRecording()
+        val secs = acousticEngine.currentRecording()?.seconds?.toInt() ?: 0
         _uiState.update {
-            it.copy(isRecording = acousticEngine.isRecording(), recordingSec = 0, recordingReady = ready)
+            it.copy(isRecording = acousticEngine.isRecording(), recordingSec = secs, recordingReady = ready)
         }
         return ready
     }
@@ -1469,33 +1489,66 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
 
     /** Zip with the 14-21 kHz sound (WAV), the telemetry of the same session (CSV) and a short description. */
     suspend fun buildRecordingShareIntent(): Intent? = withContext(Dispatchers.IO) {
-        val recording = acousticEngine.currentRecording()?.takeIf { it.isFinished } ?: return@withContext null
+        val recording = acousticEngine.currentRecording()?.takeIf { it.isFinished && it.startedAtEpochMs > 0L }
+            ?: return@withContext null
         val rows = synchronized(csvBuffer) { csvBuffer.toList() }
-        val file = File(exportDir(), "mobilethermo_recording_${recording.startedAtEpochMs}.zip")
-        ZipOutputStream(file.outputStream().buffered()).use { zip ->
-            zip.putNextEntry(ZipEntry("info.txt"))
-            val startIso = isoFormatLocal.get()?.format(Date(recording.startedAtEpochMs)) ?: ""
-            zip.write(
-                ("start_iso=$startIso\nstart_epoch_ms=${recording.startedAtEpochMs}\n" +
-                    "seconds=${recording.seconds}\nsample_rate_hz=${recording.sampleRateHz}\n" +
-                    "channels=${recording.channels}\n" +
-                    "content=14-21 kHz only, lower frequencies removed before storage\n").toByteArray()
-            )
-            zip.putNextEntry(ZipEntry("sound_14_21khz.wav"))
-            recording.writeWav(zip)
-            zip.putNextEntry(ZipEntry("telemetry.csv"))
-            zip.write(StringWriter().also { writeCsv(it, rows) }.toString().toByteArray())
-            zip.closeEntry()
+        synchronized(exportLock) {
+            var tmp: File? = null
+            try {
+                val dir = exportDir()
+                val file = File(dir, "mobilethermo_recording_${recording.startedAtEpochMs}.zip")
+                tmp = File.createTempFile("mobilethermo_recording_", ".tmp", dir)
+                ZipOutputStream(tmp.outputStream().buffered()).use { zip ->
+                    zip.putNextEntry(ZipEntry("info.txt"))
+                    val startIso = isoFormatLocal.get()?.format(Date(recording.startedAtEpochMs)) ?: ""
+                    zip.write(
+                        ("start_iso=$startIso\nstart_epoch_ms=${recording.startedAtEpochMs}\n" +
+                            "seconds=${recording.seconds}\nsample_rate_hz=${recording.sampleRateHz}\n" +
+                            "channels=${recording.channels}\n" +
+                            "content=14-21 kHz only, lower frequencies removed before storage\n").toByteArray()
+                    )
+                    zip.putNextEntry(ZipEntry("sound_14_21khz.wav"))
+                    recording.writeWav(zip)
+                    zip.putNextEntry(ZipEntry("telemetry.csv"))
+                    zip.write(StringWriter().also { writeCsv(it, rows) }.toString().toByteArray())
+                    zip.closeEntry()
+                }
+                if (!tmp.renameTo(file)) {
+                    return@synchronized null
+                }
+                shareIntent(file, "application/zip", "MobileThermo recording")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (tmp != null && tmp.exists()) tmp.delete()
+            }
         }
-        shareIntent(file, "application/zip", "MobileThermo recording")
     }
 
     suspend fun buildCsvShareIntent(): Intent? = withContext(Dispatchers.IO) {
         val rows = synchronized(csvBuffer) { csvBuffer.toList() }
         if (rows.isEmpty()) return@withContext null
-        val file = File(exportDir(), "mobilethermo_${System.currentTimeMillis()}.csv")
-        file.bufferedWriter().use { writeCsv(it, rows) }
-        shareIntent(file, "text/csv", "MobileThermo Telemetry CSV")
+        synchronized(exportLock) {
+            var tmp: File? = null
+            try {
+                val dir = exportDir()
+                val file = File(dir, "mobilethermo_${System.currentTimeMillis()}.csv")
+                tmp = File.createTempFile("mobilethermo_", ".tmp", dir)
+                tmp.bufferedWriter().use { writeCsv(it, rows) }
+                if (!tmp.renameTo(file)) {
+                    return@synchronized null
+                }
+                shareIntent(file, "text/csv", "MobileThermo Telemetry CSV")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (tmp != null && tmp.exists()) tmp.delete()
+            }
+        }
     }
 
     /** Cache folder for shared files; anything older than a day is removed. */
@@ -1503,7 +1556,7 @@ class MobileThermoViewModel(application: Application) : AndroidViewModel(applica
         val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
         val cutoffMs = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.extension in setOf("csv", "zip") && f.lastModified() < cutoffMs) f.delete()
+            if (f.isFile && f.extension in setOf("csv", "zip", "tmp") && f.lastModified() < cutoffMs) f.delete()
         }
         return dir
     }

@@ -2,9 +2,9 @@ cff-version: 1.2.0
 message: "If you use MobileThermo or its accompanying technical paper in your research, please cite it using these metadata."
 type: software
 title: "MobileThermo: Hardware-Free Ambient Temperature Change Sensing on Commodity Smartphones via Ultrasonic Phase Interferometry and Thermal-RC Kalman Fusion"
-version: "1.0.7"
+version: "1.0.8"
 doi: "10.5281/zenodo.25453521"
-date-released: "2026-12-23"
+date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/NTCHuy/MobileThermo"
 url: "https://github.com/NTCHuy/MobileThermo"

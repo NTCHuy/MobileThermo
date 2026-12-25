@@ -441,6 +441,7 @@ class SensorFusionFilter {
     private var acousticOnlyDeltaC = 0.0
     private var acousticOnlyVarC2 = 0.04
     private var ambAtDropoutC = Double.NaN
+    private var baselineAtDropoutC = Double.NaN
 
     // How far the ambient may really have moved since the zero without being measured (C^2)
     private var unseenChangeVarC2 = 0.0
@@ -485,6 +486,7 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        baselineAtDropoutC = Double.NaN
         unseenChangeVarC2 = 0.0
         unseenAtDropoutC2 = 0.0
     }
@@ -497,6 +499,7 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        baselineAtDropoutC = Double.NaN
         unseenChangeVarC2 = 0.0
         unseenAtDropoutC2 = 0.0
     }
@@ -513,6 +516,7 @@ class SensorFusionFilter {
         acousticOnlyDeltaC = 0.0
         acousticOnlyVarC2 = 0.04
         ambAtDropoutC = Double.NaN
+        baselineAtDropoutC = Double.NaN
         unseenChangeVarC2 = 0.0
         unseenAtDropoutC2 = 0.0
     }
@@ -693,9 +697,12 @@ class SensorFusionFilter {
 
         // 1. Acoustic fast-transient prediction with relock re-anchor
         if (acousticUsable) {
-            if (!wasAcousticActive && driftFree && acousticStepSpansGap && ambAtDropoutC.isFinite()) {
-                // The gap step already contains whatever the battery channel inferred meanwhile
-                fusedAmbC = ambAtDropoutC
+            if (!wasAcousticActive && driftFree && acousticStepSpansGap &&
+                ambAtDropoutC.isFinite() && baselineAtDropoutC.isFinite() && baselineAmbC.isFinite()
+            ) {
+                // Keep any baseline-level correction learned during the dropout while replacing only the
+                // deltaT change across the gap with the exact drift-free acoustic gap step.
+                fusedAmbC = baselineAmbC + (ambAtDropoutC - baselineAtDropoutC)
                 unseenChangeVarC2 = unseenAtDropoutC2
             }
             fusedAmbC += acousticStep(acousticDeltaStepC, driftFree, acousticStepSpansGap)
@@ -709,9 +716,11 @@ class SensorFusionFilter {
                 unseenChangeVarC2 += (0.002 * dt) + acousticNoiseVar
             }
             ambAtDropoutC = Double.NaN
+            baselineAtDropoutC = Double.NaN
         } else {
             if (wasAcousticActive) {
                 ambAtDropoutC = fusedAmbC
+                baselineAtDropoutC = baselineAmbC
                 unseenAtDropoutC2 = unseenChangeVarC2
             }
             unseenChangeVarC2 += UNSEEN_CHANGE_C2_PER_SEC * dt

@@ -1,0 +1,6 @@
+v1.0.8 release:
+- Fixed phantom ΔT jump after picking up and setting down the phone while battery settles
+- Cleared stale battery readings after background idle reset
+- Fixed close-echo detection in 17-21K (SILENT) mode under heavy chassis leakage
+- Fixed CAL d timing/sample race on band switch and prevented silence from dropping dual-mic FMCW to mono
+- Mono 17-21K now re-sweeps to >= 17 kHz; hardened CSV/ZIP exports and expanded tests to 99

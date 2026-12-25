@@ -166,7 +166,9 @@ class FmcwChirpProcessor(
         /** 1-sigma random error of [deltaPhaseFromZeroRad]; NaN while not locked. */
         val deltaPhaseSigmaRad: Double = Double.NaN,
         /** Echo pattern changed since the reference (someone moving close by, phone relocated). */
-        val sceneDisturbed: Boolean = false
+        val sceneDisturbed: Boolean = false,
+        /** True only when both stereo channels carry signal and are nearly identical (mono-duplicated HAL). */
+        val stereoDuplicated: Boolean = false
     )
 
     companion object {
@@ -178,9 +180,9 @@ class FmcwChirpProcessor(
         private const val EQ_REG_DELTA = 0.15
         private const val POWER_SPEC_EMA_ALPHA = 0.25
         private const val BEAT_FREQ_EMA_ALPHA = 0.22
-        // Conservative WIDE cross-channel multipath thresholds: a close +3 cm far echo (+20.5 Hz)
-        // and a strong near-mic chassis leak "brother" (+21.8 Hz for 3.2 cm spacing) overlap in
-        // s_L * conj(s_R), so flagging both prevents biased uncalibrated absoluteTempC estimates.
+        // WIDE cross-channel multipath thresholds: when opposite-side -f_near energy confirms a
+        // chassis-leak "brother" tone, fitLeakBrother() solves both tones jointly and gates on
+        // WIDE_MULTIPATH_TWO_TONE_RES; otherwise split-half + single-tone Hann residual gates apply.
         private const val WIDE_MULTIPATH_SPLIT_HZ = 1.50
         private const val WIDE_MULTIPATH_JOINT_SPLIT_HZ = 0.65
         private const val WIDE_MULTIPATH_MAINLOBE_RES = 0.105
@@ -584,8 +586,10 @@ class FmcwChirpProcessor(
             sumEnergyR += r * r
             sumEnergy += l * l + r * r
         }
+        val hasSignal = sumEnergy > 1e-10
         val relDiff = if (sumEnergy > 1e-12) sqrt(2.0 * sumDiffSq / sumEnergy) else 0.0
-        val stereoSeparated = sumEnergy > 1e-10 && relDiff > STEREO_MIN_REL_DIFF
+        val stereoSeparated = hasSignal && relDiff > STEREO_MIN_REL_DIFF
+        val stereoDuplicated = hasSignal && relDiff <= STEREO_MIN_REL_DIFF
         val (windDetected, windScore) = detectIncoherentWind(stereoSeparated)
 
         if (!stereoSeparated) {
@@ -593,7 +597,8 @@ class FmcwChirpProcessor(
                 beatFreqHz = Double.NaN, smoothedBeatFreqHz = smoothedBeatHz, snrDb = -100.0,
                 isLocked = false, stereoSeparated = false, rightIsFar = polarityScore > 0.0,
                 deltaPhaseFromZeroRad = if (zeroBaselinePhase.isNaN()) 0.0 else (trackedPhaseRad - zeroBaselinePhase),
-                windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen
+                windDetected = windDetected, windScore = windScore, zeroGen = appliedZeroGen,
+                stereoDuplicated = stereoDuplicated
             )
         }
         // Phase tracking runs on every stereo frame. Low-frequency wind buffeting stays outside the chirp

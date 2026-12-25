@@ -132,4 +132,11 @@ class DeviceHardwareCatalogTest {
     fun `short Nothing model codes do not match other makers`() {
         assertNull(DeviceHardwareCatalog.matchDevice("Acme", "A0151"))
     }
+
+    @Test
+    fun matchDevice_avoidsPartialNumericTokenFalseMatches() {
+        assertNull(DeviceHardwareCatalog.matchDevice("Samsung", "Galaxy A5"))
+        assertNull(DeviceHardwareCatalog.matchDevice("OnePlus", "OnePlus 1"))
+        assertNull(DeviceHardwareCatalog.matchDevice("Xiaomi", "Xiaomi 1"))
+    }
 }

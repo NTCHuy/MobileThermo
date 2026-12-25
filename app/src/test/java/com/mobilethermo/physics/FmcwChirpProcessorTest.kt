@@ -863,6 +863,61 @@ class FmcwChirpProcessorTest {
         }
     }
 
+    @Test
+    fun fmcw_silenceIsNotClassifiedAsDuplicatedMonoHal() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.HIGH)
+        val silence = DoubleArray(proc.frameSamples)
+        proc.pushStereoBlock(silence, silence)
+        val silentRes = proc.pushStereoBlock(silence, silence)
+        assertFalse(silentRes.stereoSeparated)
+        assertFalse("Silence must not be mistaken for a mono-duplicated stereo HAL", silentRes.stereoDuplicated)
+
+        val mono = proc.txWaveform.copyOf()
+        proc.pushStereoBlock(mono, mono.copyOf())
+        val dupRes = proc.pushStereoBlock(mono, mono.copyOf())
+        assertFalse(dupRes.stereoSeparated)
+        assertTrue("Identical non-silent channels must flag stereoDuplicated", dupRes.stereoDuplicated)
+    }
+
+    @Test
+    fun fmcwSilent_closeFaceDetectedDespiteHeavyChassisLeakage() {
+        val proc = FmcwChirpProcessor(sampleRateHz = fs, band = ChirpBand.SILENT)
+        val tx = proc.txWaveform
+        val c = CramerAcoustics.speedOfSoundMps(20.0, 0.50)
+        fun path(gain: Double, metres: Double) = gain to periodicFractionalDelay(tx, 910.4 + metres / c * fs)
+        fun frame(close: Boolean): Pair<DoubleArray, DoubleArray> {
+            val near = arrayListOf(path(0.70, 0.030), path(0.45, 0.0))
+            val far = arrayListOf(path(0.35, 0.180), path(0.75, 0.0), path(0.10, 0.180 + 0.25))
+            if (close) {
+                far += path(0.35 * 0.6, 0.180 + 0.11)
+                near += path(0.10 * 0.6, 0.030 + 0.22)
+            }
+            return combineWeighted(*near.toTypedArray()) to combineWeighted(*far.toTypedArray())
+        }
+        repeat(14) {
+            val (l, r) = frame(close = false)
+            proc.pushStereoBlock(l, r, nominalPathLengthM = 0.150)
+        }
+        proc.zeroBaseline()
+        repeat(10) {
+            val (l, r) = frame(close = false)
+            assertFalse(proc.pushStereoBlock(l, r, nominalPathLengthM = 0.150).sceneDisturbed)
+        }
+        var res = proc.pushStereoBlock(frame(true).first, frame(true).second, nominalPathLengthM = 0.150)
+        repeat(15) {
+            val (l, r) = frame(close = true)
+            res = proc.pushStereoBlock(l, r, nominalPathLengthM = 0.150)
+        }
+        assertTrue("SILENT mode must detect close face even under heavy zero-lag chassis leak", res.sceneDisturbed)
+        val deltaT = CramerAcoustics.deltaTFromPhaseShiftRad(
+            deltaPhiRad = res.deltaPhaseFromZeroRad,
+            pathLengthM = 0.150,
+            freqHz = ChirpBand.SILENT.centerFreqHz,
+            refTempC = 20.0
+        )
+        assertEquals("Delta-T must stay held during close face", 0.0, deltaT, 0.4)
+    }
+
     /** Exact circular fractional-sample delay (the TX frame loops, so circular is faithful). */
     private fun delayed(x: DoubleArray, samples: Double): DoubleArray {
         val n = x.size

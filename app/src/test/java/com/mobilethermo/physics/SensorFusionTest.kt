@@ -541,4 +541,52 @@ class SensorFusionTest {
         }
         assertTrue("+5 K in the room read as $deltaC after 50 min", deltaC > 3.4 && deltaC < 5.5)
     }
+
+    @Test
+    fun fusion_dropoutWhileBatterySettlesDoesNotBakePhantomDeltaT() {
+        val filter = SensorFusionFilter()
+        // 1. Lock in still air (true room = 21 C, battery RC starts wrong at 25 C)
+        repeat(10) {
+            filter.update(
+                dtSec = 0.5, rcAmbientC = 25.0, rcVarianceC2 = 4.56,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 35.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 0.1, isDualMicDifferential = true, acousticSigmaC = 0.08
+            )
+        }
+        // 2. 120 s pickup dropout while RC settles from 25 C toward 21 C in still air
+        for (i in 0 until 240) {
+            val t = i * 0.5
+            val rc = 21.0 + 4.0 * kotlin.math.exp(-t / 60.0)
+            val rcVar = 0.56 + 4.0 * kotlin.math.exp(-t / 60.0)
+            filter.update(
+                dtSec = 0.5, rcAmbientC = rc, rcVarianceC2 = rcVar,
+                acousticDeltaStepC = Double.NaN, acousticSnrDb = Double.NaN, acousticGateOpen = false,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.HELD_IN_HAND,
+                minutesSinceCal = (5.0 + t) / 60.0, isDualMicDifferential = true, acousticSigmaC = Double.NaN
+            )
+        }
+        // 3. Relock in still air (true gap step = 0.0 K): deltaT must not jump and learned level must stay
+        val relock = filter.update(
+            dtSec = 0.5, rcAmbientC = 21.5, rcVarianceC2 = 1.1,
+            acousticDeltaStepC = 0.0, acousticSnrDb = 35.0, acousticGateOpen = true,
+            hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+            minutesSinceCal = 2.1, isDualMicDifferential = true,
+            acousticSigmaC = 0.08, acousticStepSpansGap = true
+        )
+        assertTrue("Relock in still air must not spike deltaT, got ${relock.deltaTC}", abs(relock.deltaTC) < 0.25)
+        assertTrue("Relock must keep learned ambient level near 22 C, got ${relock.ambientEstimateC}", relock.ambientEstimateC < 23.0)
+
+        var settled = relock
+        repeat(360) {
+            settled = filter.update(
+                dtSec = 0.5, rcAmbientC = 21.0, rcVarianceC2 = 0.8,
+                acousticDeltaStepC = 0.0, acousticSnrDb = 35.0, acousticGateOpen = true,
+                hwAmbientC = null, isCharging = false, motionRegime = DeviceMotionRegime.STATIONARY_FLAT,
+                minutesSinceCal = 5.0, isDualMicDifferential = true, acousticSigmaC = 0.08
+            )
+        }
+        assertEquals(21.0, settled.ambientEstimateC, 0.3)
+        assertTrue("Still air 3 min after relock must remain near 0 deltaT, got ${settled.deltaTC}", abs(settled.deltaTC) < 0.25)
+    }
 }

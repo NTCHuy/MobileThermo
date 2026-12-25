@@ -123,6 +123,9 @@ class AcousticInterferometerEngine(private val context: Context) {
             else -> ReadAction.OK
         }
 
+        internal fun shouldResweepMonoOnBandSwitch(prev: ChirpBand, next: ChirpBand): Boolean =
+            (next == ChirpBand.SILENT) != (prev == ChirpBand.SILENT)
+
         private val EXTERNAL_OUTPUT_TYPES: Set<Int> = buildSet {
             add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
             add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
@@ -243,11 +246,17 @@ class AcousticInterferometerEngine(private val context: Context) {
     }
 
     fun setChirpBand(band: ChirpBand) {
-        if (activeChirpBand == band) return
+        val prev = activeChirpBand
+        if (prev == band) return
         activeChirpBand = band
-        if (running.get() && txModeFmcw) {
-            // Defer FFT-heavy FmcwChirpProcessor recreation to the audio RX thread (no main-thread jank)
-            fmcwReinitRequested.set(true)
+        if (running.get()) {
+            if (txModeFmcw) {
+                // Defer FFT-heavy FmcwChirpProcessor recreation to the audio RX thread (no main-thread jank)
+                fmcwReinitRequested.set(true)
+            } else if (shouldResweepMonoOnBandSwitch(prev, band)) {
+                // Honor SILENT >= 17 kHz promise (and allow stronger 14-17 kHz when leaving SILENT) in mono CW mode
+                sweepRequested.set(true)
+            }
         }
     }
 
@@ -286,7 +295,11 @@ class AcousticInterferometerEngine(private val context: Context) {
     fun zeroBaseline(): Int {
         val gen = zeroGenCounter.incrementAndGet()
         if (txModeFmcw) {
-            fmcwProcessor.zeroBaseline(gen)
+            // If an FMCW band switch/reset is pending on the RX thread, do not tag the outgoing processor
+            // with this generation; the reinitialized processor will receive >= gen once settled.
+            if (!fmcwReinitRequested.get()) {
+                fmcwProcessor.zeroBaseline(gen)
+            }
         } else {
             demodulator.zeroBaseline(gen)
         }
@@ -765,10 +778,14 @@ class AcousticInterferometerEngine(private val context: Context) {
                 // Handle FMCW re-initialization (band switch or user-requested rescan) on audio RX thread
                 if (txModeFmcw && (fmcwReinitRequested.compareAndSet(true, false) || fmcwProcessor.band != activeChirpBand)) {
                     val desiredBand = activeChirpBand
+                    val pendingGen = zeroGenCounter.get()
                     if (fmcwProcessor.band != desiredBand) {
-                        fmcwProcessor = FmcwChirpProcessor(sampleRateHz = sampleRateHz, band = desiredBand)
+                        fmcwProcessor = FmcwChirpProcessor(sampleRateHz = sampleRateHz, band = desiredBand).apply {
+                            if (pendingGen > 0) zeroBaseline(pendingGen)
+                        }
                     } else {
                         fmcwProcessor.reset()
+                        if (pendingGen > 0) fmcwProcessor.zeroBaseline(pendingGen)
                     }
                     settleBlocks = 12
                     consecutiveDupStereoBlocks = 0
@@ -830,7 +847,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                     )
                     if (!running.get()) return
 
-                    if (!res.stereoSeparated) {
+                    if (res.stereoDuplicated) {
                         consecutiveDupStereoBlocks++
                         if (consecutiveDupStereoBlocks >= 10) {
                             // HAL is duplicating mono onto both stereo channels -> switch cleanly to MONO CW
@@ -840,7 +857,7 @@ class AcousticInterferometerEngine(private val context: Context) {
                             sweepRequested.set(true)
                             continue
                         }
-                    } else {
+                    } else if (res.stereoSeparated) {
                         consecutiveDupStereoBlocks = 0
                     }
 

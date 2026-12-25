@@ -42,7 +42,7 @@ jobs:
             echo "=== Inspecting $APK ==="
             PERMS=$("$AAPT2" dump badging "$APK" | grep "^uses-permission:" || true)
             echo "$PERMS"
-            UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
+            UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|name='com\.mobilethermo\.app(\.debug)?\.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
             if [ -n "$UNEXPECTED" ]; then
               echo "ERROR: Unexpected permission outside allowlist detected in $APK:"
               echo "$UNEXPECTED"

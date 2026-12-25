@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach APKs to (e.g. v1.0.7)"
+        description: "Release tag to build and attach APKs to (e.g. v1.0.8)"
         required: true
         type: string
 
@@ -134,7 +134,7 @@ jobs:
           echo "Inspecting permissions in $RELEASE_APK..."
           PERMS=$("$AAPT2" dump badging "$RELEASE_APK" | grep "^uses-permission:" || true)
           echo "$PERMS"
-          UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
+          UNEXPECTED=$(echo "$PERMS" | grep -vE "^$|name='android\.permission\.(RECORD_AUDIO|INTERNET)'|name='com\.mobilethermo\.app(\.debug)?\.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'" || true)
           if [ -n "$UNEXPECTED" ]; then
             echo "ERROR: Unexpected permission outside allowlist detected in $RELEASE_APK:"
             echo "$UNEXPECTED"

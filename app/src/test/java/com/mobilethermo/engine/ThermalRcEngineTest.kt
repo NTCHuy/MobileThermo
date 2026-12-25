@@ -109,4 +109,26 @@ class ThermalRcEngineTest {
         assertEquals(26.3, engine.refresh().batteryTempC, 0.01)
         engine.stop()
     }
+
+    @Test
+    fun resetEstimator_clearsStaleBatterySnapshotAfterIdle() {
+        val engine = ThermalRcEngine(app)
+        engine.start()
+        batteryReceiver().onReceive(app, battery(358, 12))
+        assertEquals(35.8, engine.refresh().batteryTempC, 0.01)
+
+        // Simulate >10 s background idle: stop + resetEstimator must clear cached 35.8 C before new sticky arrives
+        engine.stop()
+        engine.resetEstimator()
+        engine.start()
+        val beforeSticky = engine.refresh()
+        assertTrue("Stale pre-background batteryTempC must be cleared, got ${beforeSticky.batteryTempC}", beforeSticky.batteryTempC.isNaN())
+        assertTrue("Stale pre-background RC estimate must be cleared, got ${beforeSticky.rcAmbientEstimateC}", beforeSticky.rcAmbientEstimateC.isNaN())
+
+        batteryReceiver().onReceive(app, battery(220, 5_000))
+        val fresh = engine.refresh()
+        assertEquals(22.0, fresh.batteryTempC, 0.01)
+        assertTrue("Fresh estimate must start below 22.0 C, got ${fresh.rcAmbientEstimateC}", fresh.rcAmbientEstimateC < 22.0)
+        engine.stop()
+    }
 }

@@ -64,11 +64,11 @@ def verify_catalog() -> tuple[int, int, int, int]:
         r_th = p.get("r")
         tau = p.get("t")
         dual = p.get("d")
-        if not isinstance(l_m, (int, float)) or not (0.015 <= l_m <= 0.25):
+        if not isinstance(l_m, (int, float)) or not (0.02 <= l_m <= 0.25):
             fail(f"Out-of-range acoustic path l={l_m!r} for {pid}")
-        if not isinstance(r_th, (int, float)) or not (0.5 <= r_th <= 20.0):
+        if not isinstance(r_th, (int, float)) or not (1.5 <= r_th <= 10.0):
             fail(f"Out-of-range thermal_rth r={r_th!r} for {pid}")
-        if not isinstance(tau, (int, float)) or not (60 <= tau <= 7200):
+        if not isinstance(tau, (int, float)) or not (300 <= tau <= 2000):
             fail(f"Out-of-range thermal_tau t={tau!r} for {pid}")
         if dual not in (0, 1):
             fail(f"Invalid dual-speaker flag d={dual!r} for {pid}")

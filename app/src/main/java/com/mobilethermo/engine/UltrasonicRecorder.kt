@@ -86,14 +86,18 @@ class UltrasonicRecorder(
             // Until the filter is full its abrupt start would let low frequencies through
             if (framesSeen < TAP_COUNT) continue
             if (stored == room) break
+            val mid = (TAP_COUNT - 1) / 2
             for (c in 0 until channels) {
                 val h = history[c]
                 var acc = 0f
-                var i = historyPos
-                for (tap in taps) {
-                    acc += tap * h[i]
-                    if (++i == TAP_COUNT) i = 0
+                var iLo = historyPos
+                var iHi = if (historyPos == 0) TAP_COUNT - 1 else historyPos - 1
+                for (k in 0 until mid) {
+                    acc += taps[k] * (h[iLo] + h[iHi])
+                    if (++iLo == TAP_COUNT) iLo = 0
+                    if (--iHi < 0) iHi = TAP_COUNT - 1
                 }
+                acc += taps[mid] * h[iLo]
                 out[stored * channels + c] = Math.round(acc).coerceIn(-32768, 32767).toShort()
             }
             if (startedAtEpochMs == 0L) startedAtEpochMs = nowEpochMs - (frames - f) * 1000L / sampleRateHz
