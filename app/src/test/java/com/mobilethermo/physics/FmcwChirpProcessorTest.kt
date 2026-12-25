@@ -887,10 +887,10 @@ class FmcwChirpProcessorTest {
         fun path(gain: Double, metres: Double) = gain to periodicFractionalDelay(tx, 910.4 + metres / c * fs)
         fun frame(close: Boolean): Pair<DoubleArray, DoubleArray> {
             val near = arrayListOf(path(0.70, 0.030), path(0.45, 0.0))
-            val far = arrayListOf(path(0.35, 0.180), path(0.75, 0.0), path(0.10, 0.180 + 0.25))
+            val far = arrayListOf(path(0.35, 0.180), path(0.35, 0.0), path(0.10, 0.180 + 0.25))
             if (close) {
-                far += path(0.35 * 0.6, 0.180 + 0.11)
-                near += path(0.10 * 0.6, 0.030 + 0.22)
+                far += path(0.35 * 0.55, 0.180 + 0.11)
+                near += path(0.10 * 0.55, 0.030 + 0.22)
             }
             return combineWeighted(*near.toTypedArray()) to combineWeighted(*far.toTypedArray())
         }

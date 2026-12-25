@@ -339,15 +339,26 @@ class CrossSpectrumDelayTracker(
             val lo = max(1, (0.55 * expected / lagStep).toInt())
             val hi = min(n / 2 - 2, (1.45 * expected / lagStep).toInt())
             if (hi <= lo + 1) return false
-            var best = -1.0
-            var bestLag = 0
+            var bestPeak = -1.0
+            var bestPeakLag = 0
+            var bestAny = -1.0
+            var bestAnyLag = 0
             for (sign in intArrayOf(1, -1)) {
                 for (j in lo..hi) {
                     val idx = if (sign > 0) j else n - j
                     val p = sRe[idx] * sRe[idx] + sIm[idx] * sIm[idx]
-                    if (p > best) { best = p; bestLag = sign * j }
+                    if (p > bestAny) { bestAny = p; bestAnyLag = sign * j }
+                    val prevIdx = if (sign > 0) j - 1 else (n - (j - 1)) % n
+                    val nextIdx = if (sign > 0) j + 1 else n - (j + 1)
+                    val pPrev = sRe[prevIdx] * sRe[prevIdx] + sIm[prevIdx] * sIm[prevIdx]
+                    val pNext = sRe[nextIdx] * sRe[nextIdx] + sIm[nextIdx] * sIm[nextIdx]
+                    if (p >= pPrev && p >= pNext && p > bestPeak) {
+                        bestPeak = p
+                        bestPeakLag = sign * j
+                    }
                 }
             }
+            val bestLag = if (bestPeak > 0.0) bestPeakLag else bestAnyLag
             directLagSec = bestLag * lagStep
             rightIsFar = bestLag > 0
         }
@@ -460,8 +471,8 @@ class CrossSpectrumDelayTracker(
         val sign = if (directLagSec < 0.0) -1 else 1
         val direct = abs(directLagSec)
         val rawFrom = ((direct - GATE_HALF_WIDTH_CELLS / bandwidthHz) / lagStep).toInt()
-        // Never include lag 0 (or negative lags): constant structure-borne chassis leakage dilutes echo changes
-        val minLagBin = if (direct > 2.0 * lagStep) 2 else 1
+        // Exclude lag 0 and the near-zero chassis-leakage mainlobe (< 0.5 * direct) that dilutes SILENT / short-path echo changes
+        val minLagBin = max(1, (0.5 * direct / lagStep).toInt())
         val from = max(minLagBin, rawFrom)
         val to = ((direct + EARLY_ECHO_SEC) / lagStep).toInt().coerceIn(from, n / 2 - 1)
         var crossRe = 0.0
